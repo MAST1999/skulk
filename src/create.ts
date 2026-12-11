@@ -1,4 +1,6 @@
-import { isEventBuiltin, Limits, type Builtin, type Condition, type Watch } from "./watch.ts"
+import { defaultKinds, Review, reviewName } from "./review.ts"
+import { formatDuration } from "./text.ts"
+import { isEventBuiltin, Limits, type Builtin, type Condition, type ReviewCondition, type ReviewKind, type Watch } from "./watch.ts"
 
 interface Common {
   readonly id: string
@@ -105,6 +107,7 @@ export function whenWatch(
 ): Watch {
   validateCommon(input)
   const condition = input.condition
+  if (condition.type === "mr-review") throw new Error("review watches are created with skulk mr watch")
   const event = isEventBuiltin(condition)
   const minInterval = event ? Limits.minEventIntervalMs : Limits.minIntervalMs
   const intervalMs = input.intervalMs ?? (event ? Limits.eventIntervalMs : Limits.minIntervalMs)
@@ -201,5 +204,55 @@ export function exitsWatch(
     maxFailures,
     dueAt: input.now,
     deadlineAt: input.now + deadlineMs,
+  }
+}
+
+export interface ReviewOptions {
+  readonly kinds?: readonly ReviewKind[]
+  /** null turns reminders off when amending. */
+  readonly remindAfterMs?: number | null
+  readonly maxAgeMs?: number
+  readonly ignoreSelf?: boolean
+}
+
+/**
+ * A review watch's config: options given replace the ones in `base` (when amending), the rest are kept.
+ * `--remind-after` implies the reminder kind. Max age has its own bound (30d), not the 14d poll deadline.
+ */
+export function reviewCondition(options: ReviewOptions, base?: ReviewCondition): ReviewCondition {
+  const remindAfterMs = options.remindAfterMs === null ? undefined : (options.remindAfterMs ?? base?.remindAfterMs)
+  if (remindAfterMs !== undefined && !(remindAfterMs >= Review.minRemindMs)) throw new Error(`--remind-after must be at least ${formatDuration(Review.minRemindMs)}`)
+  const requested = options.kinds ?? base?.kinds.filter((kind) => kind !== "reminder") ?? defaultKinds
+  if (options.kinds?.includes("reminder") && remindAfterMs === undefined) throw new Error("--on reminder needs --remind-after DURATION")
+  const kinds = [...new Set([...requested.filter((kind) => kind !== "reminder"), ...(remindAfterMs !== undefined ? (["reminder"] as const) : [])])]
+  if (kinds.length === 0) throw new Error("--on needs at least one kind")
+  const maxAgeMs = options.maxAgeMs ?? base?.maxAgeMs ?? Review.defaultMaxAgeMs
+  if (!(maxAgeMs > 0 && maxAgeMs <= Review.maxAgeMs)) throw new Error(`--max-age must be between 0 and ${formatDuration(Review.maxAgeMs)}`)
+  return {
+    type: "mr-review",
+    kinds,
+    // Present even when undefined, so an amendment's merge patch removes a reminder that was turned off.
+    remindAfterMs,
+    maxAgeMs,
+    ignoreSelf: options.ignoreSelf ?? base?.ignoreSelf ?? true,
+    rev: (base?.rev ?? 0) + 1,
+  }
+}
+
+/** The session's review watch (one per session, named mr:<session>), before its MRs are registered. */
+export function reviewWatch(input: Omit<Common, "name" | "noDeliver"> & { readonly options: ReviewOptions }): Watch {
+  validateCommon(input)
+  const condition = reviewCondition(input.options)
+  return {
+    ...base({ ...input, name: reviewName(input.sessionID) }),
+    kind: "poll",
+    condition,
+    intervalMs: Review.intervalMs,
+    // Only a pre-review daemon reads this (it misreads the watch as a command poll); it delays that
+    // daemon's "failed" wake by hours. The review path never counts failures against the watch.
+    maxFailures: 100,
+    dueAt: input.now,
+    nextCheckAt: input.now,
+    deadlineAt: input.now + condition.maxAgeMs,
   }
 }

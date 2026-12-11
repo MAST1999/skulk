@@ -37,6 +37,21 @@ export { daemonPID, looksLikeDaemon, pidPath } from "./pid.ts"
 
 const stamp = () => new Date().toISOString()
 
+/** What this daemon understands beyond the v1 watch types, recorded in the store's meta table at start. */
+export const daemonFeatures = ["mr-review"] as const
+
+/** Why a running daemon cannot run `feature` (it started from older code), or undefined if it can. */
+export function staleDaemon(store: Store, feature: (typeof daemonFeatures)[number]) {
+  const pid = daemonPID(store.root)
+  if (pid === undefined) return undefined
+  let meta: { pid?: number; features?: string[] } | undefined
+  try {
+    meta = JSON.parse(store.getMeta("daemon") ?? "null") ?? undefined
+  } catch {}
+  if (meta?.pid === pid && meta.features?.includes(feature)) return undefined
+  return `the running skulk daemon (pid ${pid}) started from code that predates review watches and would misread one; restart it onto the current code first (see README: "skulk mr")`
+}
+
 /** Ended watches and their logs are kept this long, then deleted. */
 export const retentionMs = 30 * 24 * 3600_000
 
@@ -111,6 +126,8 @@ export async function runDaemon(store: Store) {
     console.log(`${stamp()} skulk daemon already running (pid ${daemonPID(root)}); exiting`)
     return
   }
+  // Lets the CLI tell this daemon from one that predates review watches (which would misread them).
+  store.setMeta("daemon", JSON.stringify({ pid: process.pid, features: daemonFeatures }))
   // launchd creates its StandardOutPath before applying the plist's Umask.
   if (existsSync(join(root, "daemon.log"))) chmodSync(join(root, "daemon.log"), 0o600)
   const release = () => {

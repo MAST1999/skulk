@@ -3,9 +3,10 @@ import { join } from "node:path"
 import { checkBuiltin, type BuiltinDeps } from "./builtin.ts"
 import { evaluate, outputTail, type Check, type RunResult } from "./condition.ts"
 import { wakeText } from "./message.ts"
+import { ReviewRunner } from "./review-engine.ts"
 import { logDirectory, type Store } from "./store.ts"
 import { clip } from "./text.ts"
-import { isBuiltin, Limits, type Outcome, type Status, type Watch } from "./watch.ts"
+import { isBuiltin, isReview, Limits, type Outcome, type Status, type Watch } from "./watch.ts"
 
 export type DeliveryResult = { readonly ok: true } | { readonly ok: false; readonly permanent: boolean; readonly error: string }
 
@@ -54,6 +55,7 @@ export function processAlive(pid: number) {
 }
 
 const isBlocking = (watch: Watch) => watch.status === "active" && watch.condition?.type === "exits"
+// mr-review counts as built-in here, so it is never run as a command even if it reached `process()`.
 const runsCommand = (watch: Watch) => watch.kind === "poll" && !isBuiltin(watch.condition)
 
 const sweepIntervalMs = 60_000
@@ -80,8 +82,29 @@ export class Engine {
   private readonly inFlight = new Map<string, Running>()
   private sweeping = false
   private lastSweepAt = 0
+  private reviewRunner: ReviewRunner | undefined
+  private readonly bootAt: number
 
-  constructor(private readonly deps: EngineDeps) {}
+  constructor(private readonly deps: EngineDeps) {
+    this.bootAt = deps.now()
+  }
+
+  /** Review watches have their own path (events, coalesced wakes, re-wakes); see review-engine.ts. */
+  private get review() {
+    if (!this.deps.builtin) throw new Error("review watches need probes")
+    this.reviewRunner ??= new ReviewRunner({
+      store: this.deps.store,
+      now: this.deps.now,
+      deliver: this.deps.deliver,
+      newMessageID: this.deps.newMessageID,
+      log: (watchID, line) => this.log(watchID, line),
+      builtin: this.deps.builtin,
+      deliverFinal: (watch) => this.deliver(watch),
+      deliveryBackoff,
+      bootAt: this.bootAt,
+    })
+    return this.reviewRunner
+  }
 
   private log(watchID: string, line: string) {
     this.deps.log?.(watchID, line)
@@ -114,6 +137,7 @@ export class Engine {
     const done = (async () => {
       try {
         if (watch.status === "firing") await this.deliver(watch)
+        else if (isReview(watch)) await this.review.process(watch)
         else await this.process(watch, controller.signal)
       } catch (error) {
         this.log(watch.id, `internal error: ${clip(String(error))}`)
