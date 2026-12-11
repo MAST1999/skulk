@@ -48,6 +48,12 @@ export class Harness {
   /** The capacity summary the probe prints, as `mac-sim-lease --status` would. */
   capacity = capacityLine(50, 0, 60)
   readonly sessions = new Map<string, "idle" | "busy" | "missing">()
+  /** When an idle session last went idle (sessionInfo); absent means unknown. */
+  readonly idleAt = new Map<string, number>()
+  /** Sessions whose lookup throws, like an unreachable OpenCode. */
+  readonly unreachable = new Set<string>()
+  /** Replaces the scripted probe results, e.g. a fake GitLab answering `glab api` calls. */
+  exec: ((argv: readonly string[]) => Promise<RunResult>) | undefined
   /** Replaces the scripted results, e.g. to run a real command or hold a check open. */
   runner: ((watch: Watch, signal?: AbortSignal) => Promise<RunResult>) | undefined
   readonly deadPIDs = new Set<number>()
@@ -74,10 +80,19 @@ export class Harness {
       log: (id, line) => this.logs.push(`${id} ${line}`),
       builtin: {
         capacity: async () => ok(this.capacity),
-        sessionState: async (session) => this.sessions.get(session) ?? "busy",
+        sessionState: async (session) => {
+          if (this.unreachable.has(session)) throw new Error("connection refused")
+          return this.sessions.get(session) ?? "busy"
+        },
+        sessionInfo: async (session) => {
+          if (this.unreachable.has(session)) throw new Error("connection refused")
+          const state = this.sessions.get(session) ?? "busy"
+          return state === "idle" ? { state, idleAt: this.idleAt.get(session) } : { state }
+        },
         watchStatus: (ref) => this.store.find(ref)?.status,
         exec: async (argv) => {
           this.probes.push(argv)
+          if (this.exec) return this.exec(argv)
           return this.probeResults.shift() ?? ok("")
         },
       },
