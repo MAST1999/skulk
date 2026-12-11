@@ -4,15 +4,18 @@ import { join, resolve } from "node:path"
 import { parseArgs } from "node:util"
 import { evaluate } from "./condition.ts"
 import { displayCommand } from "./message.ts"
-import { exitsWatch, pollWatch, timerWatch, whenWatch } from "./create.ts"
+import { exitsWatch, pollWatch, timerWatch, whenWatch, type ReviewOptions } from "./create.ts"
 import { checkBuiltin, describeCapacity, parseCapacity } from "./builtin.ts"
-import { daemonPID, nudge, runDaemon } from "./daemon.ts"
+import { daemonPID, nudge, runDaemon, staleDaemon } from "./daemon.ts"
+import { displayRef, parseRefs } from "./forge.ts"
+import { describeMr, parseKinds, Review, summarizeEvents, waitingOn } from "./review.ts"
+import { addReview, findReview, removeReview, watchReview } from "./review-ops.ts"
 import { env } from "./env.ts"
 import { fileLogger, logPath } from "./engine.ts"
 import { legacyStateDirectory, Store } from "./store.ts"
 import { allowExec, builtinDeps, capacityCommand, defaultPath, launchdLabel, probeCapacity, runWatch, sessionExists, watchID } from "./system.ts"
 import { clip, formatDuration, formatTime, parseDuration, parseTime, redact, relative } from "./text.ts"
-import { describeCondition, isEventBuiltin, isOpen, Limits, type Builtin, type Condition, type Watch } from "./watch.ts"
+import { describeCondition, isEventBuiltin, isOpen, isReview, Limits, type Builtin, type Condition, type ReviewCondition, type Watch } from "./watch.ts"
 
 const usage = `skulk: wake an OpenCode session at a time, or when an external event or polled condition holds.
 (\`wake\` is an alias for \`skulk\`.)
@@ -46,6 +49,24 @@ Built-in conditions (evaluated by the daemon; no probe script to write)
       every listed watch has ended (fired, expired, failed or was cancelled)
   Built-in watches take --every (default 15s for gh-run/pr-checks/npm/gl-pipeline, 1m for capacity/idle/done),
   --deadline, --failures, --no-check, --name and --session.
+
+Review watches (your own GitLab merge requests; report-only, GET requests through \`glab api\`)
+  skulk mr watch <ref>... --do <instruction> [--on KINDS] [--remind-after 2h] [--max-age 7d]
+                 [--keep-own-comments] [--session S]
+      creates the session's review watch (mr:<session>), or amends the open one: new refs are
+      added, options given replace the old ones. Checks every 5m; wakes with a summary of new
+      events (counts and usernames, never comment text) until you ack them; ends when every MR is
+      merged or closed, at --max-age (default 7d, max 30d), on \`skulk mr stop\`, or when the
+      session is gone. refs: group/project!42 or https://host/group/project/-/merge_requests/42
+      kinds: approval, comment, changes-requested, pipeline, conflict, merged (default: all of
+      these) and reminder (via --remind-after: no approval N after registration, then every N)
+  skulk mr add <ref>...            register more MRs on the open watch
+  skulk mr remove <ref>...         stop watching MRs (drops their pending events)
+  skulk mr pending [--json]        unacknowledged events, newest state per MR, and the ack command
+  skulk mr ack --through N         acknowledge events up to #N (never more than you have seen)
+  skulk mr status [--json]         every open review watch and what each MR is waiting on
+  skulk mr stop                    end the session's review watch
+  mr verbs act on $OPENCODE_SESSION_ID's watch unless --session is given.
 
 Polls (one wake when the condition holds, then the watch ends)
   skulk poll --every <duration> <condition> --do <instruction> [options] -- <command...>
@@ -149,6 +170,11 @@ const { values: flags, positionals } = (() => {
         "newer-than": { type: "string" },
         "published-after": { type: "string" },
         wait: { type: "boolean", short: "W" },
+        on: { type: "string" },
+        "remind-after": { type: "string" },
+        "max-age": { type: "string" },
+        "keep-own-comments": { type: "boolean" },
+        through: { type: "string" },
         help: { type: "boolean", short: "h" },
       },
     })
@@ -576,7 +602,230 @@ function resizeSlot(slot: string | undefined) {
   nudge(store.root)
 }
 
+// --- review watches (skulk mr) ---
+
+function mrSession() {
+  const sessionID = flags.session ?? process.env.OPENCODE_SESSION_ID
+  if (!sessionID) fail("no session: pass --session ses_… (or run inside OpenCode)")
+  return sessionID
+}
+
+function reviewOptions(): ReviewOptions {
+  const remind = flags["remind-after"]
+  return {
+    kinds: flags.on !== undefined ? parseOr(() => parseKinds(flags.on!)) : undefined,
+    remindAfterMs: remind === undefined ? undefined : remind === "off" || remind === "0" ? null : parseOr(() => parseDuration(remind)),
+    maxAgeMs: flags["max-age"] !== undefined ? parseOr(() => parseDuration(flags["max-age"]!)) : undefined,
+    ignoreSelf: flags["keep-own-comments"] ? false : undefined,
+  }
+}
+
+const refList = (refs: readonly string[]) => refs.map(displayRef).join(", ")
+
+function describeReview(condition: ReviewCondition) {
+  return [
+    `reports ${condition.kinds.join(", ")}`,
+    condition.remindAfterMs !== undefined ? `reminds every ${formatDuration(condition.remindAfterMs)} without approval` : undefined,
+    condition.ignoreSelf ? "ignores the account's own comments" : "includes the account's own comments",
+  ]
+    .filter(Boolean)
+    .join("; ")
+}
+
+async function mrWatch(args: readonly string[]) {
+  const refs = parseOr(() => parseRefs(args))
+  const stale = staleDaemon(store, "mr-review")
+  if (stale) fail(stale)
+  const options = reviewOptions()
+  const target = await targetSession()
+  const now = Date.now()
+  const result = parseOr(() =>
+    watchReview(store, { id: watchID(), sessionID: target.sessionID, refs, instruction: flags.do, options, now, createdBy: process.env.OPENCODE_SESSION_ID }),
+  )
+  const watch = result.watch
+  const condition = watch.condition as ReviewCondition
+  const log = fileLogger(store.root)
+  log(watch.id, `${result.created ? "created" : "amended"} review watch for ${watch.sessionID} by ${watch.createdBy ?? `pid ${process.ppid}`}: added ${result.added.join(", ") || "no MRs"}; ${describeReview(condition)} (rev ${condition.rev})`)
+  nudge(store.root)
+  if (flags.json) return console.log(JSON.stringify({ ...watch, mrs: store.reviewMrs(watch.id) }, null, 2))
+  const total = store.reviewMrs(watch.id).length
+  const lines = [
+    result.created
+      ? `Created ${watch.id} (${watch.name}): watching ${refList(result.added)} for ${target.sessionID}${target.title ? ` (${target.title})` : ""}.`
+      : `Updated ${watch.name}: ${result.added.length ? `added ${refList(result.added)}` : "no new MRs"}; ${total} merge request${total === 1 ? "" : "s"} watched.`,
+    `Checks every ${formatDuration(Review.intervalMs)}; ${describeReview(condition)}.`,
+    `Ends when every MR is merged or closed, or at ${formatTime(watch.deadlineAt)} (${relative(watch.deadlineAt, now)}). The first check only records each MR's state.`,
+  ]
+  console.log(lines.join("\n") + daemonWarning())
+}
+
+function mrAdd(args: readonly string[]) {
+  const refs = parseOr(() => parseRefs(args))
+  const stale = staleDaemon(store, "mr-review")
+  if (stale) fail(stale)
+  const result = parseOr(() => addReview(store, mrSession(), refs, Date.now()))
+  fileLogger(store.root)(result.watch.id, `added ${result.added.join(", ") || "nothing new"}`)
+  nudge(store.root)
+  console.log(result.added.length ? `Added ${refList(result.added)} to ${result.watch.name}.` : `Already watching ${refList(refs.map((ref) => ref.ref))}.`)
+}
+
+function mrRemove(args: readonly string[]) {
+  const refs = parseOr(() => parseRefs(args)).map((ref) => ref.ref)
+  const result = parseOr(() => removeReview(store, mrSession(), refs))
+  if (result.removed.length) fileLogger(store.root)(result.watch.id, `removed ${result.removed.join(", ")} and their events`)
+  nudge(store.root)
+  const missing = refs.filter((ref) => !result.removed.includes(ref))
+  console.log(
+    [
+      result.removed.length ? `Removed ${refList(result.removed)} from ${result.watch.name}.` : undefined,
+      missing.length ? `Not watched: ${refList(missing)}.` : undefined,
+      result.left === 0 && isOpen(result.watch) ? "No merge requests left: `skulk mr add` adds more, `skulk mr stop` ends the watch." : undefined,
+    ]
+      .filter(Boolean)
+      .join("\n"),
+  )
+}
+
+function mrPending() {
+  const sessionID = mrSession()
+  const watch = findReview(store, sessionID)
+  if (!watch) fail(`no review watch for ${sessionID}`)
+  const events = store.reviewEvents(watch.id, { unacked: true })
+  const mrs = store.reviewMrs(watch.id)
+  const through = events.at(-1)?.seq
+  if (flags.json) return console.log(JSON.stringify({ watch: watch.id, name: watch.name, status: watch.status, events, mrs, ackThrough: through }, null, 2))
+  console.log(`${watch.name} (${watch.id}, ${watch.status}): ${events.length} unacknowledged event${events.length === 1 ? "" : "s"}.`)
+  for (const event of events) console.log(`  #${event.seq}  ${formatTime(event.at)}  ${displayRef(event.ref)}  ${event.kind}: ${clip(event.text, 300)}`)
+  if (events.length) {
+    console.log("Summary:")
+    for (const line of summarizeEvents(events)) console.log(`  ${clip(line, 400)}`)
+  }
+  console.log("Now:")
+  for (const mr of mrs) console.log(`  ${describeMr(mr)}`)
+  if (through !== undefined) console.log(`Acknowledge with: skulk mr ack --through ${through}`)
+}
+
+function mrAck() {
+  if (flags.through === undefined) fail("--through N is required: acknowledge only the events `skulk mr pending` showed you")
+  const through = Number(flags.through)
+  if (!Number.isInteger(through) || through < 1) fail("--through must be an event number from `skulk mr pending`")
+  const sessionID = mrSession()
+  const watch = findReview(store, sessionID)
+  if (!watch) fail(`no review watch for ${sessionID}`)
+  const count = parseOr(() => store.ackReview(watch.id, through, Date.now()))
+  fileLogger(store.root)(watch.id, `acknowledged ${count} events through #${through}`)
+  nudge(store.root)
+  const left = store.reviewEvents(watch.id, { unacked: true }).length
+  console.log(`Acknowledged ${count} event${count === 1 ? "" : "s"} through #${through}.${left ? ` ${left} newer event${left === 1 ? "" : "s"} still pending.` : ""}`)
+}
+
+function mrStop() {
+  const sessionID = mrSession()
+  const watch = findReview(store, sessionID)
+  if (!watch || !isOpen(watch)) return console.log(`No open review watch for ${sessionID}.`)
+  cancel([watch.id])
+}
+
+function reviewWakeState(watch: Watch, now: number) {
+  const parts: string[] = []
+  if (watch.lastWakeAt !== undefined) parts.push(`last wake ${relative(watch.lastWakeAt, now)}`)
+  if (watch.wakeMessageID && watch.wakeDeliveredAt === undefined && watch.status === "active")
+    parts.push(`wake not delivered yet${watch.lastWakeError ? ` (${clip(watch.lastWakeError, 120)})` : ""}${watch.nextWakeAt !== undefined ? `, retry ${relative(watch.nextWakeAt, now)}` : ""}`)
+  else if (watch.nextWakeAt !== undefined && watch.status === "active") parts.push(`next re-wake ${relative(watch.nextWakeAt, now)} if still unacknowledged`)
+  return parts
+}
+
+function reviewView(watch: Watch) {
+  const mrs = store.reviewMrs(watch.id)
+  const events = store.reviewEvents(watch.id, { unacked: true })
+  return {
+    id: watch.id,
+    name: watch.name,
+    session: watch.sessionID,
+    status: watch.status,
+    createdAt: watch.createdAt,
+    expiresAt: watch.deadlineAt,
+    condition: watch.condition,
+    lastCheckAt: watch.lastCheckAt,
+    nextCheckAt: watch.nextCheckAt,
+    lastWakeAt: watch.lastWakeAt,
+    wakeDelivered: watch.wakeMessageID === undefined ? undefined : watch.wakeDeliveredAt !== undefined,
+    nextWakeAt: watch.nextWakeAt,
+    lastWakeError: watch.lastWakeError,
+    pending: events.length,
+    ackThrough: events.at(-1)?.seq,
+    mrs: mrs.map((mr) => ({
+      ref: mr.ref,
+      host: mr.host,
+      title: mr.record?.title,
+      sha: mr.record?.sha.slice(0, 8),
+      state: mr.endedState ?? mr.record?.state,
+      approvers: mr.record?.approvers,
+      unresolvedThreads: mr.record?.unresolvedThreads,
+      pipeline: mr.record?.pipeline,
+      mergeStatus: mr.record?.mergeStatus,
+      waitingOn: waitingOn(mr),
+      pending: events.filter((event) => event.ref === mr.ref).length,
+      consecutiveErrors: mr.consecutiveErrors,
+      lastError: mr.lastError,
+    })),
+  }
+}
+
+function mrStatus() {
+  const now = Date.now()
+  const open = store.open()
+  const reviews = open.filter(isReview)
+  if (flags.json) return console.log(JSON.stringify({ watches: reviews.map(reviewView), open: open.length, limit: Limits.maxActive }, null, 2))
+  if (reviews.length === 0) console.log("No open review watches.")
+  for (const watch of reviews) {
+    const view = reviewView(watch)
+    const header = [
+      `${watch.name} (${watch.id}) for ${watch.sessionID}`,
+      watch.status === "firing" ? "delivering its final wake" : `started ${relative(watch.createdAt, now)}, ends ${relative(watch.deadlineAt, now)}`,
+      watch.lastCheckAt !== undefined ? `checked ${relative(watch.lastCheckAt, now)}` : "not checked yet",
+      `${view.pending} pending${view.ackThrough !== undefined ? ` (ack through #${view.ackThrough})` : ""}`,
+      ...reviewWakeState(watch, now),
+    ]
+    console.log(header.join(" · "))
+    for (const mr of store.reviewMrs(watch.id)) {
+      const pending = view.mrs.find((item) => item.ref === mr.ref)?.pending ?? 0
+      console.log(`  ${describeMr(mr)}${pending ? ` · ${pending} pending` : ""}`)
+    }
+  }
+  console.log(`${open.length}/${Limits.maxActive} open watches.${daemonWarning()}`)
+}
+
+async function mr(sub: string | undefined, args: readonly string[]) {
+  switch (sub) {
+    case "watch":
+      return mrWatch(args)
+    case "add":
+      return mrAdd(args)
+    case "remove":
+    case "rm":
+      return mrRemove(args)
+    case "pending":
+      return mrPending()
+    case "ack":
+      return mrAck()
+    case "status":
+      return mrStatus()
+    case "stop":
+      return mrStop()
+    default:
+      fail("skulk mr watch|add|remove|pending|ack|status|stop … (see skulk help)")
+  }
+}
+
 function row(watch: Watch, now: number) {
+  if (isReview(watch) && isOpen(watch)) {
+    const mrs = store.reviewMrs(watch.id)
+    const pending = store.reviewEvents(watch.id, { unacked: true }).length
+    const state = watch.status === "firing" ? "delivering final wake" : `reviewing ${mrs.length} MR${mrs.length === 1 ? "" : "s"}, next check ${relative(watch.nextCheckAt ?? watch.dueAt, now)}`
+    const value = `${pending} pending · ${mrs.map((mr) => `!${mr.ref.split("!").at(-1)} ${waitingOn(mr)}`).join(", ")}`
+    return [watch.id, watch.name, watch.sessionID, state, clip(value, 60)]
+  }
   const next =
     watch.status === "active"
       ? watch.kind === "timer"
@@ -615,7 +864,19 @@ function show(watch: Watch) {
     ["Created by", watch.createdBy ?? (watch.ownerPID ? `pid ${watch.ownerPID}` : undefined)],
     ["Instruction", watch.instruction],
   ]
-  if (watch.kind === "timer") lines.push(["Fires", at(watch.dueAt)])
+  if (isReview(watch)) {
+    const events = store.reviewEvents(watch.id, { unacked: true })
+    lines.push(
+      ["Condition", `${describeCondition(watch.condition)}, every ${formatDuration(Review.intervalMs)}; ${describeReview(watch.condition)}`],
+      ["Max age", at(watch.deadlineAt)],
+      ["Next check", watch.status === "active" ? at(watch.nextCheckAt) : "–"],
+      ["Last check", at(watch.lastCheckAt)],
+      ["Checks", String(watch.checks)],
+      ["Pending", `${events.length}${events.length ? ` (skulk mr ack --through ${events.at(-1)!.seq})` : ""}`],
+      ["Wake", reviewWakeState(watch, now).join(" · ") || "none yet"],
+    )
+    for (const mr of store.reviewMrs(watch.id)) lines.push(["MR", describeMr(mr)])
+  } else if (watch.kind === "timer") lines.push(["Fires", at(watch.dueAt)])
   else
     lines.push(
       ["Command", watch.command ? redact(displayCommand(watch.command)) : undefined],
@@ -680,7 +941,8 @@ function status() {
   const pid = daemonPID(store.root)
   const open = store.open()
   console.log(pid ? `Daemon running (pid ${pid}).` : "Daemon NOT running. Start it with launchd (see README) or `skulk daemon`.")
-  console.log(`${open.length}/${Limits.maxActive} open watches. State: ${store.root}`)
+  const reviews = open.filter(isReview).length
+  console.log(`${open.length}/${Limits.maxActive} open watches${reviews ? ` (${reviews} review watch${reviews === 1 ? "" : "es"}: skulk mr status)` : ""}. State: ${store.root}`)
   if (store.root === legacyStateDirectory())
     console.log("Pre-rename state: it moves to ~/.local/state/skulk once the old wake daemon (dev.kitlangton.wake) stops.")
 }
@@ -744,6 +1006,9 @@ switch (verb) {
     break
   case "when":
     await createWhen(rest[0], rest.slice(1))
+    break
+  case "mr":
+    await mr(rest[0], rest.slice(1))
     break
   case "wait": {
     const target = resolveWatch(rest[0])
