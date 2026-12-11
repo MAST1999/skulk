@@ -1,11 +1,17 @@
 import type { BuiltinDeps } from "./builtin.ts"
 import type { Delivery, DeliveryResult } from "./engine.ts"
-import { defaultHost, forgeFor, parseRef, type MrRef, type Probe } from "./forge.ts"
+import { configuredHosts, defaultHost, forgeFor, MrError, parseRef, reasonOf, type MrRef, type Probe } from "./forge.ts"
 import { gitlabForge } from "./gitlab-mr.ts"
 import { diffSnapshots, jitterMs, Review, reviewWakeText, rewakeDelay, type ReviewWakeKind } from "./review.ts"
 import type { NewReviewEvent, ReviewMr, ReviewMrState, Store } from "./store.ts"
-import { clip } from "./text.ts"
-import type { ReviewCondition, Watch } from "./watch.ts"
+import { clip, formatDuration } from "./text.ts"
+import { isReview, type ReviewCondition, type Watch } from "./watch.ts"
+
+/** Lookups shared by the MRs of one check, so a failing host or account is asked once per check, not per MR. */
+interface CheckRound {
+  readonly accounts: Map<string, string | MrError>
+  readonly hosts: Map<string, MrError | null>
+}
 
 export interface ReviewDeps {
   readonly store: Store
@@ -34,11 +40,14 @@ export class ReviewRunner {
   /** The GitLab account per host, learned once; a failed lookup is retried on the next check. */
   private readonly accounts = new Map<string, string>()
   private readonly caughtUp = new Set<string>()
+  /** Non-default hosts glab confirmed it is logged in to. */
+  private readonly knownHosts = new Set<string>()
 
   constructor(private readonly deps: ReviewDeps) {}
 
-  async process(watch: ReviewWatch) {
+  async process(initial: ReviewWatch, signal?: AbortSignal) {
     const { store } = this.deps
+    let watch = initial
     let now = this.deps.now()
     // After downtime every review watch is overdue at once; spread their first checks over a few seconds.
     if (watch.dueAt < this.deps.bootAt && !this.caughtUp.has(watch.id) && now < watch.deadlineAt) {
@@ -49,7 +58,13 @@ export class ReviewRunner {
         return this.deps.log(watch.id, `catching up after downtime in ${Math.round((dueAt - now) / 1000)}s`)
       }
     }
-    if (now >= watch.deadlineAt) return this.finish(watch, "expired")
+    if (now >= watch.deadlineAt) {
+      if ((await this.finish(watch, "expired")) !== "extended") return
+      // `skulk mr watch --max-age` extended the watch after this tick read it: carry on with the new deadline.
+      const fresh = store.get(watch.id)
+      if (!fresh || fresh.status !== "active" || !isReview(fresh)) return
+      watch = fresh
+    }
 
     if (now - (watch.lastSessionCheckAt ?? watch.createdAt) >= Review.sessionCheckMs) {
       if (!store.patch(watch.id, "active", { lastSessionCheckAt: now })) return
@@ -59,8 +74,11 @@ export class ReviewRunner {
     }
 
     let nextCheckAt = watch.nextCheckAt ?? watch.createdAt
+    let listed: ReadonlySet<string> | undefined
     if (now >= nextCheckAt) {
-      await this.check(watch, now)
+      const result = await this.check(watch, now, signal)
+      if (result === "aborted") return this.deps.log(watch.id, "check stopped (daemon stopping or watch ended); unchecked MRs are read next time")
+      listed = result
       now = this.deps.now()
       nextCheckAt = now + Review.intervalMs
       if (!store.patch(watch.id, "active", { checks: watch.checks + 1, lastCheckAt: now, nextCheckAt }))
@@ -68,9 +86,13 @@ export class ReviewRunner {
     }
 
     const mrs = store.reviewMrs(watch.id)
-    if (mrs.length > 0 && mrs.every((mr) => mr.endedState)) return this.finish(watch, "met")
-    // An MR added while the check ran has not been read yet: take its baseline right away.
-    if (mrs.some((mr) => !mr.endedState && mr.checkedAt === undefined)) nextCheckAt = Math.min(nextCheckAt, now)
+    if (mrs.length > 0 && mrs.every((mr) => mr.endedState)) {
+      await this.finish(watch, "met")
+      return
+    }
+    // An MR added (by `skulk mr add`) since this check listed the MRs has not been read: take its baseline
+    // right away. MRs deferred by the check's time budget wait for the next check.
+    if (mrs.some((mr) => !mr.endedState && mr.checkedAt === undefined && !listed?.has(mr.ref))) nextCheckAt = Math.min(nextCheckAt, now)
 
     const current = store.get(watch.id)
     if (!current || current.status !== "active") return
@@ -80,41 +102,119 @@ export class ReviewRunner {
     store.patch(watch.id, "active", { nextCheckAt, dueAt })
   }
 
-  private probe(watch: Watch): Probe {
+  private probe(watch: Watch, signal?: AbortSignal): Probe {
     const exec = this.deps.builtin.exec
     if (!exec) throw new Error("review watches need an exec probe")
-    return (argv, options) => exec(argv, watch, options)
+    return (argv, options) => exec(argv, watch, { ...options, signal })
   }
 
-  /** `failed` holds hosts whose lookup already failed this check, so it is retried once per check, not per MR. */
-  private async account(watch: Watch, host: string | undefined, failed: Set<string>) {
+  private accountKey = (host: string) => `glab-user:${host}`
+
+  /**
+   * The account glab uses on `host`, whose comments are ignored. Asked once per daemon run; the answer is
+   * also kept in `meta`, so a failed lookup after a restart falls back to the last known account. With no
+   * answer at all the snapshot fails (and is retried), rather than reporting the agent's own comments.
+   */
+  private async account(watch: Watch, host: string | undefined, probe: Probe, round: CheckRound): Promise<string | MrError> {
     const key = host ?? defaultHost
-    const known = this.accounts.get(key)
-    if (known || failed.has(key)) return known
-    const name = await gitlabForge().whoami(host, this.probe(watch))
-    if (name instanceof Error) {
-      failed.add(key)
-      this.deps.log(watch.id, `could not tell which account glab uses on ${key} (${clip(name.message, 200)}); not ignoring any comments this check`)
-      return undefined
+    const known = this.accounts.get(key) ?? round.accounts.get(key)
+    if (known !== undefined) return known
+    const name = await gitlabForge().whoami(host, probe)
+    let result: string | MrError
+    if (!(name instanceof MrError)) {
+      this.accounts.set(key, name)
+      this.deps.store.setMeta(this.accountKey(key), name)
+      result = name
+    } else {
+      const cached = this.deps.store.getMeta(this.accountKey(key))
+      this.deps.log(
+        watch.id,
+        cached
+          ? `could not ask glab which account it uses on ${key} (${name.reason}); using the last known account ${cached}`
+          : `could not tell which account glab uses on ${key} (${name.reason}): ${clip(name.message, 200)}`,
+      )
+      result = cached ?? new MrError(`cannot tell which account glab uses (${name.reason})`, name.message)
     }
-    this.accounts.set(key, name)
-    return name
+    round.accounts.set(key, result)
+    return result
   }
 
   /** The accounts whose comments are ignored, for the wake text. */
   accountsFor(mrs: readonly ReviewMr[]) {
-    return [...new Set(mrs.map((mr) => this.accounts.get(mr.host ?? defaultHost)).filter((name): name is string => name !== undefined))]
+    const names = mrs.map((mr) => {
+      const key = mr.host ?? defaultHost
+      return this.accounts.get(key) ?? this.deps.store.getMeta(this.accountKey(key))
+    })
+    return [...new Set(names.filter((name): name is string => name !== undefined))]
   }
 
-  private async check(watch: ReviewWatch, now: number) {
+  /** Hosts other than gitlab.com are read only when $SKULK_GITLAB_HOSTS lists them or glab is logged in to them. */
+  private async hostAllowed(host: string, probe: Probe, round: CheckRound): Promise<MrError | undefined> {
+    if (configuredHosts().has(host) || this.knownHosts.has(host)) return undefined
+    const earlier = round.hosts.get(host)
+    if (earlier !== undefined) return earlier ?? undefined
+    const known = await gitlabForge().hostKnown(host, probe)
+    const result = known === "known" ? undefined : known === "unknown" ? new MrError("host not known to glab", `${host} is not a host glab is logged in to`) : known
+    if (known === "known") this.knownHosts.add(host)
+    round.hosts.set(host, result ?? null)
+    return result
+  }
+
+  /**
+   * Reads every open MR, least recently checked first, within a time budget: MRs left over when it runs
+   * out are read first at the next check, so a slow host delays others by one check at most, never
+   * indefinitely. Returns the MRs it considered, or "aborted" when the engine's signal stopped it.
+   */
+  private async check(watch: ReviewWatch, now: number, signal?: AbortSignal): Promise<ReadonlySet<string> | "aborted"> {
     const condition = watch.condition
-    const failedAccounts = new Set<string>()
-    for (const mr of this.deps.store.reviewMrs(watch.id)) {
-      if (mr.endedState) continue
-      const { state, events } = await this.checkOne(watch, condition, mr, now, failedAccounts)
+    const started = this.deps.now()
+    const round: CheckRound = { accounts: new Map(), hosts: new Map() }
+    const mrs = this.deps.store
+      .reviewMrs(watch.id)
+      .filter((mr) => !mr.endedState)
+      .sort((a, b) => (a.checkedAt ?? 0) - (b.checkedAt ?? 0) || a.addedAt - b.addedAt)
+    for (const [index, mr] of mrs.entries()) {
+      if (signal?.aborted) return "aborted"
+      if (index > 0 && this.deps.now() - started >= Review.checkBudgetMs) {
+        this.deps.log(watch.id, `check took over ${formatDuration(Review.checkBudgetMs)}; ${mrs.slice(index).map((other) => other.ref).join(", ")} deferred to the next check`)
+        break
+      }
+      let result: { state: ReviewMrState; events: NewReviewEvent[] }
+      try {
+        result = await this.checkOne(watch, condition, mr, now, round, signal)
+      } catch (error) {
+        // Anything unexpected (malformed data a parser let through) fails this MR's check like an API error.
+        result = this.failed(watch, mr, error, now)
+      }
+      if (signal?.aborted) return "aborted"
+      const { state, events } = result
       const saved = this.deps.store.saveReviewCheck(watch.id, mr.ref, state, events, this.deps.now())
       if (saved === undefined) this.deps.log(watch.id, `${mr.ref}: removed (or watch ended) during the check; result discarded`)
       else if (saved.length > 0) this.deps.log(watch.id, `${mr.ref}: events ${saved.map((seq, index) => `#${seq} ${events[index]!.kind}`).join(", ")}`)
+    }
+    return new Set(mrs.map((mr) => mr.ref))
+  }
+
+  /** A failed (or partial) snapshot keeps the previous record: no event can come from missing data. */
+  private failed(watch: Watch, mr: ReviewMr, error: unknown, now: number): { state: ReviewMrState; events: NewReviewEvent[] } {
+    const reason = reasonOf(error)
+    const message = error instanceof Error ? error.message : String(error)
+    const errors = mr.consecutiveErrors + 1
+    const events: NewReviewEvent[] = []
+    const degraded = errors >= Review.degradedAfter && mr.degradedAt === undefined
+    // The event says only skulk's classification; the raw line (server-controlled) stays in last_error.
+    if (degraded) events.push({ kind: "degraded", text: `cannot read this MR (${errors} failed checks): ${reason}` })
+    this.deps.log(watch.id, `${mr.ref}: check failed (${errors} in a row): ${reason}: ${clip(message)}`)
+    return {
+      state: {
+        ...mr,
+        consecutiveErrors: errors,
+        lastError: message.slice(0, 500),
+        lastErrorReason: reason,
+        lastErrorAt: mr.consecutiveErrors === 0 ? now : mr.lastErrorAt,
+        degradedAt: degraded ? now : mr.degradedAt,
+      },
+      events,
     }
   }
 
@@ -123,30 +223,27 @@ export class ReviewRunner {
     condition: ReviewCondition,
     mr: ReviewMr,
     now: number,
-    failedAccounts: Set<string>,
+    round: CheckRound,
+    signal?: AbortSignal,
   ): Promise<{ state: ReviewMrState; events: NewReviewEvent[] }> {
-    let ref: MrRef | Error
-    try {
-      const parsed = parseRef(mr.ref)
-      ref = parsed.forge === "gitlab" ? { ...parsed, ...(mr.host ? { host: mr.host } : {}) } : new Error(`${mr.ref} is not a GitLab merge request`)
-    } catch (error) {
-      ref = error as Error
+    const parsed = parseRef(mr.ref)
+    if (parsed.forge !== "gitlab") return this.failed(watch, mr, new MrError("not a GitLab merge request"), now)
+    const ref: MrRef = { ...parsed, ...(mr.host ? { host: mr.host } : {}) }
+    const forge = forgeFor(ref)
+    if (forge instanceof Error) return this.failed(watch, mr, new MrError("forge not supported", forge.message), now)
+    const probe = this.probe(watch, signal)
+    if (ref.host !== undefined) {
+      const refused = await this.hostAllowed(ref.host, probe, round)
+      if (refused) return this.failed(watch, mr, refused, now)
     }
-    const forge = ref instanceof Error ? ref : forgeFor(ref)
-    const self = !(ref instanceof Error) && mr.record && condition.ignoreSelf ? await this.account(watch, ref.host, failedAccounts) : undefined
-    const snapshot = ref instanceof Error ? ref : forge instanceof Error ? forge : await forge.snapshot(ref, this.probe(watch), mr.record)
-    if (snapshot instanceof Error) {
-      // A failed (or partial) snapshot keeps the previous record: no event can come from missing data.
-      const errors = mr.consecutiveErrors + 1
-      const events: NewReviewEvent[] = []
-      const degraded = errors >= Review.degradedAfter && mr.degradedAt === undefined
-      if (degraded) events.push({ kind: "degraded", text: `cannot read this MR (${errors} failed checks): \`${clip(snapshot.message, 200).replace(/`/g, "'")}\`` })
-      this.deps.log(watch.id, `${mr.ref}: check failed (${errors} in a row): ${clip(snapshot.message)}`)
-      return {
-        state: { ...mr, consecutiveErrors: errors, lastError: snapshot.message.slice(0, 500), lastErrorAt: mr.consecutiveErrors === 0 ? now : mr.lastErrorAt, degradedAt: degraded ? now : mr.degradedAt },
-        events,
-      }
+    let self: string | undefined
+    if (mr.record && condition.ignoreSelf) {
+      const account = await this.account(watch, ref.host, probe, round)
+      if (account instanceof MrError) return this.failed(watch, mr, account, now)
+      self = account
     }
+    const snapshot = await forge.snapshot(ref, probe, mr.record)
+    if (snapshot instanceof Error) return this.failed(watch, mr, snapshot, now)
     const { newNotes: _notes, ...record } = snapshot
     // The first snapshot is a silent baseline: nothing before registration is news.
     const events = mr.record ? diffSnapshots(mr.record, snapshot, { kinds: condition.kinds, self }) : []
@@ -168,8 +265,9 @@ export class ReviewRunner {
 
   /**
    * Delivers a coalesced wake for unacknowledged events. New events always get a new wake at once; a
-   * delivered but unacknowledged batch is repeated only when the session has gone idle since the last
-   * wake (30m, 1h, 2h, then 8h apart, at most 8 times). Returns the next time a wake needs attention.
+   * delivered but unacknowledged batch is repeated (30m, 1h, 2h, then 8h apart, at most 8 times) only
+   * while the session is idle: it either ran the wake and stopped without acking, or never ran it (a
+   * lost wake). Returns the next time a wake needs attention.
    */
   private async wake(watch: ReviewWatch, now: number): Promise<number | undefined | "ended"> {
     const { store } = this.deps
@@ -202,17 +300,20 @@ export class ReviewRunner {
       if (current.nextWakeAt === undefined || current.nextWakeAt > now) return current.nextWakeAt
       const info = await this.session(watch.sessionID)
       if (info?.state === "missing") return this.sessionGone(watch, "session not found").then(() => "ended" as const)
-      const actedOn = info?.state === "idle" && (info.idleAt === undefined || info.idleAt >= (current.lastWakeAt ?? 0))
-      if (!actedOn) {
+      // A busy (or unreachable) session is still working: never pile on.
+      if (info?.state !== "idle") {
         const later = now + Review.intervalMs
         store.patch(watch.id, "active", { nextWakeAt: later })
         this.deps.log(watch.id, `events still unacknowledged; session ${info?.state ?? "unknown"}, not re-waking yet`)
         return later
       }
+      // Idle since before the wake, a whole re-wake delay after it was delivered: the session never ran it
+      // (the wake was lost or dropped), so post it again under a new ID rather than wait forever.
+      const lost = info.idleAt !== undefined && info.idleAt < (current.lastWakeAt ?? 0)
       const rewake = current.wakeCount ?? 1
       current = this.generation(current, unacked, "rewake", now, { nextWakeAt: now, wakeAttempts: 0 }, rewake)
       if (!store.patch(watch.id, "active", pickWake(current))) return "ended"
-      this.deps.log(watch.id, `re-wake ${rewake} queued as ${current.wakeMessageID}`)
+      this.deps.log(watch.id, `${lost ? "session has been idle since before the last wake, which looks lost; " : ""}re-wake ${rewake} queued as ${current.wakeMessageID}`)
     }
     if ((current.nextWakeAt ?? 0) > now) return current.nextWakeAt
     return this.post(current)
@@ -275,12 +376,18 @@ export class ReviewRunner {
   }
 
   /** The one final wake (all merged/closed, or max age); the watch ends once it is delivered. */
-  private async finish(watch: ReviewWatch, outcome: "met" | "expired") {
+  private async finish(watch: ReviewWatch, outcome: "met" | "expired"): Promise<"extended" | void> {
     const { store } = this.deps
     const now = this.deps.now()
+    let extended = false
     const firing = store.atomically(() => {
       const fresh = store.get(watch.id)
       if (!fresh || fresh.status !== "active") return undefined
+      // A concurrent `--max-age` amendment wins over the deadline this tick read.
+      if (outcome === "expired" && fresh.deadlineAt > now) {
+        extended = true
+        return undefined
+      }
       const mrs = store.reviewMrs(watch.id)
       // Re-checked inside the transaction: an MR added meanwhile keeps the watch going.
       if (outcome === "met" && !(mrs.length > 0 && mrs.every((mr) => mr.endedState))) return undefined
@@ -298,6 +405,10 @@ export class ReviewRunner {
       }
       return store.update(next, "active") ? next : undefined
     })
+    if (extended) {
+      this.deps.log(watch.id, "max age was extended meanwhile; not ending")
+      return "extended"
+    }
     if (!firing) return this.deps.log(watch.id, "watch changed before its final wake; skipped")
     this.deps.log(watch.id, `${outcome === "met" ? "every MR merged or closed" : "max age reached"}: queueing final wake as ${firing.wakeMessageID}`)
     await this.deps.deliverFinal(firing)

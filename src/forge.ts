@@ -1,5 +1,9 @@
 import type { RunResult } from "./condition.ts"
+import { env } from "./env.ts"
 import { gitlabDefaultHost, gitlabForge } from "./gitlab-mr.ts"
+import { MrError } from "./mr-error.ts"
+
+export { MrError, reasonOf } from "./mr-error.ts"
 
 /** A registered merge request. `ref` is the canonical `group/project!42`; `host` is set only when not gitlab.com. */
 export interface MrRef {
@@ -58,17 +62,28 @@ export interface MrSnapshot {
 /** What is persisted per MR: the snapshot without the transient new-notes list. */
 export type MrRecord = Omit<MrSnapshot, "newNotes">
 
+export interface ProbeOptions {
+  readonly maxOutputBytes?: number
+  readonly timeoutMs?: number
+  /** Aborting kills the CLI (daemon stopping, or the watch ended). */
+  readonly signal?: AbortSignal
+}
+
 /** Runs a read-only CLI call (the engine's exec probe). */
-export type Probe = (argv: readonly string[], options?: { readonly maxOutputBytes?: number }) => Promise<RunResult>
+export type Probe = (argv: readonly string[], options?: ProbeOptions) => Promise<RunResult>
+
+export type HostCheck = "known" | "unknown" | MrError
 
 export interface MrForge {
   /**
    * Reads one merge request. `previous` lets a forge skip sub-resources that cannot have changed (the
    * result then carries them over); with no previous snapshot everything is read.
    */
-  snapshot(ref: MrRef, probe: Probe, previous: MrRecord | undefined): Promise<MrSnapshot | Error>
+  snapshot(ref: MrRef, probe: Probe, previous: MrRecord | undefined): Promise<MrSnapshot | MrError>
   /** The username the forge CLI is logged in as on `host`, or an error. */
-  whoami(host: string | undefined, probe: Probe): Promise<string | Error>
+  whoami(host: string | undefined, probe: Probe): Promise<string | MrError>
+  /** Whether the forge CLI is configured for `host` (so a token is only ever sent where the user logged in). */
+  hostKnown(host: string, probe: Probe): Promise<HostCheck>
 }
 
 export const githubUnsupported = "GitHub PRs are not supported yet; skulk mr watches GitLab merge requests"
@@ -96,6 +111,8 @@ export function parseRef(input: string): ParsedRef {
   const path = url && /^\/(.+?)\/-\/merge_requests\/(\d+)\/?$/.exec(url.pathname)
   if (url && path) {
     if (url.username || url.password) throw new Error(`refusing a merge request URL with credentials in it`)
+    // glab always talks HTTPS; an http:// URL is a typo or a downgrade, never something to follow.
+    if (url.protocol !== "https:") throw new Error(`refusing ${url.protocol}// merge request URL ${text}: use https://`)
     return gitlab(decodeURIComponent(path[1]!), path[2]!, url.host.toLowerCase(), text)
   }
   throw new Error(`not a merge request: ${text} (use group/project!42 or https://host/group/project/-/merge_requests/42)`)
@@ -134,4 +151,26 @@ export const displayRef = (ref: string) => {
 /** The forge that reads `ref`, or why there is none. Only GitLab is implemented; GitHub is a seam. */
 export function forgeFor(ref: ParsedRef, glab?: string): MrForge | Error {
   return ref.forge === "gitlab" ? gitlabForge(glab) : new Error(githubUnsupported)
+}
+
+/** Extra GitLab hosts allowed without asking glab, from $SKULK_GITLAB_HOSTS (comma or space separated). */
+export function configuredHosts(value = env("GITLAB_HOSTS")) {
+  return new Set((value ?? "").split(/[\s,]+/).map((host) => host.trim().toLowerCase()).filter(Boolean))
+}
+
+/**
+ * Hosts other than gitlab.com are read only if listed in $SKULK_GITLAB_HOSTS or glab is logged in to
+ * them: a ref is user input, and glab would otherwise send whatever token it has (e.g. $GITLAB_TOKEN) to
+ * an arbitrary host. Returns the hosts refused and why.
+ */
+export async function checkHosts(refs: readonly MrRef[], probe: Probe, forge: MrForge = gitlabForge()) {
+  const allowed = configuredHosts()
+  const hosts = [...new Set(refs.map((ref) => ref.host).filter((host): host is string => host !== undefined && !allowed.has(host)))]
+  const refused: string[] = []
+  for (const host of hosts) {
+    const known = await forge.hostKnown(host, probe)
+    if (known === "unknown") refused.push(`${host} is not a GitLab host glab is logged in to (run \`glab auth login --hostname ${host}\`, or add it to $SKULK_GITLAB_HOSTS)`)
+    else if (known instanceof MrError) refused.push(`could not check ${host} with glab (${known.reason})`)
+  }
+  return refused
 }

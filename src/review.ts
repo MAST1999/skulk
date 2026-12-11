@@ -18,6 +18,8 @@ export const Review = {
   /** Re-wakes per unacknowledged batch, after the first wake. */
   maxRewakes: 8,
   sessionCheckMs: hour,
+  /** Time one check may spend reading MRs before deferring the rest to the next check. */
+  checkBudgetMs: 2 * minute,
   /** Spread of catch-up checks after downtime, so every review watch does not hit the API at once. */
   maxJitterMs: 20_000,
 } as const
@@ -115,7 +117,7 @@ export function diffSnapshots(old: MrRecord, next: MrSnapshot, options: DiffOpti
 /** What the MR is waiting on, for `skulk mr status`. */
 export function waitingOn(mr: ReviewMr) {
   if (mr.endedState) return mr.endedState
-  if (mr.consecutiveErrors > 0) return `error: ${clip(mr.lastError ?? "?", 120)} since ${formatTime(mr.lastErrorAt ?? mr.checkedAt ?? 0)}`
+  if (mr.consecutiveErrors > 0) return `error: ${mr.lastErrorReason ?? "check failed"} since ${formatTime(mr.lastErrorAt ?? mr.checkedAt ?? 0)}`
   const record = mr.record
   if (!record) return "first check"
   if (record.hasConflicts) return "conflict"
@@ -128,13 +130,16 @@ export function waitingOn(mr: ReviewMr) {
   return record.mergeStatus
 }
 
-/** The per-MR facts `status` and `pending` print. Titles are other people's text: clipped and quoted. */
+/** Text a remote server controls (titles, error lines): one clipped line in backticks, so it reads as data. */
+export const quoteRemote = (text: string, max = 80) => `\`${clip(text, max).replace(/`/g, "'")}\``
+
+/** The per-MR facts `status` and `pending` print. Titles and error lines are other people's text: clipped and quoted. */
 export function describeMr(mr: ReviewMr) {
   const record = mr.record
   const parts = [displayRef(mr.ref) + (mr.host ? ` @${mr.host}` : "")]
   if (record) {
     parts.push(
-      `\`${clip(record.title, 60).replace(/`/g, "'")}\``,
+      quoteRemote(record.title, 60),
       record.state,
       `sha ${record.sha.slice(0, 8)}`,
       `approved by ${record.approvers.length ? record.approvers.join(", ") : "nobody"}`,
@@ -144,6 +149,7 @@ export function describeMr(mr: ReviewMr) {
     )
   }
   parts.push(`waiting on: ${waitingOn(mr)}`)
+  if (mr.consecutiveErrors > 0 && mr.lastError) parts.push(`last error ${quoteRemote(mr.lastError, 160)}`)
   return parts.join(" · ")
 }
 
@@ -206,7 +212,7 @@ export function reviewWakeText(
     lines.push(
       options.self && options.self.length > 0
         ? `Comments by the account itself (${options.self.map((name) => `@${name}`).join(", ")}) are ignored.`
-        : "Comments by the account itself are ignored (when skulk can tell which account glab uses).",
+        : "Comments by the account glab is logged in as are ignored.",
     )
   lines.push(`${kind === "met" || kind === "expired" ? "Originally asked" : "Next"}: ${clip(watch.instruction, 1500)}`)
   if (through !== undefined) lines.push(`Run: \`skulk mr pending\` for details, then \`skulk mr ack --through ${through}\`.`)

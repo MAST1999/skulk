@@ -1,4 +1,5 @@
 import type { Check, RunResult } from "./condition.ts"
+import type { ProbeOptions } from "./forge.ts"
 import { ghBinary, glabBinary, npmBinary } from "./system.ts"
 import { Limits, type Builtin, type Status, type Watch } from "./watch.ts"
 
@@ -18,7 +19,7 @@ export interface BuiltinDeps {
   readonly sessionInfo?: (sessionID: string) => Promise<SessionInfo>
   readonly watchStatus: (ref: string) => Status | undefined
   /** Runs an external CLI probe (`gh`, `glab` or `npm`) at the command-runner boundary. */
-  readonly exec?: (argv: readonly string[], watch: Watch, options?: { readonly maxOutputBytes?: number }) => Promise<RunResult>
+  readonly exec?: (argv: readonly string[], watch: Watch, options?: ProbeOptions) => Promise<RunResult>
 }
 
 export interface Capacity {

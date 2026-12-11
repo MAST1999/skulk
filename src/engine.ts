@@ -137,7 +137,7 @@ export class Engine {
     const done = (async () => {
       try {
         if (watch.status === "firing") await this.deliver(watch)
-        else if (isReview(watch)) await this.review.process(watch)
+        else if (isReview(watch)) await this.review.process(watch, controller.signal)
         else await this.process(watch, controller.signal)
       } catch (error) {
         this.log(watch.id, `internal error: ${clip(String(error))}`)

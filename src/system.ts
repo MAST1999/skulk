@@ -1,6 +1,7 @@
 import type { BuiltinDeps, SessionInfo } from "./builtin.ts"
 import type { RunResult } from "./condition.ts"
 import type { Delivery, DeliveryResult } from "./engine.ts"
+import type { ProbeOptions } from "./forge.ts"
 import type { Store } from "./store.ts"
 import { env } from "./env.ts"
 import { Limits, type Watch } from "./watch.ts"
@@ -167,8 +168,14 @@ export const glabBinary = () => env("GLAB") ?? "glab"
 export const npmBinary = () => env("NPM") ?? "npm"
 export const launchdLabel = () => env("LABEL") ?? "dev.kitlangton.skulk"
 
-export const runProbe = (argv: readonly string[], watch: Watch, options?: { readonly maxOutputBytes?: number }) =>
-  runCommand(argv, { cwd: watch.cwd, path: watch.path, timeoutMs: watch.timeoutMs ?? 60_000, maxOutputBytes: options?.maxOutputBytes })
+export const runProbe = (argv: readonly string[], watch: Watch, options?: ProbeOptions) =>
+  runCommand(argv, {
+    cwd: watch.cwd,
+    path: watch.path,
+    timeoutMs: options?.timeoutMs ?? watch.timeoutMs ?? 60_000,
+    maxOutputBytes: options?.maxOutputBytes,
+    signal: options?.signal,
+  })
 
 export const builtinDeps = (store: Store): BuiltinDeps => ({
   capacity: probeCapacity,

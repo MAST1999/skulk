@@ -200,6 +200,7 @@ export class Store {
         consecutive_errors INTEGER NOT NULL DEFAULT 0,
         last_error TEXT,
         last_error_at INTEGER,
+        last_error_reason TEXT,
         degraded_at INTEGER,
         checked_at INTEGER,
         PRIMARY KEY (watch_id, ref)
@@ -219,6 +220,9 @@ export class Store {
       // `ack --through N` can never cover an event created later under a reused number.
       this.db.exec("CREATE TABLE IF NOT EXISTS review_seqs (watch_id TEXT PRIMARY KEY, last_seq INTEGER NOT NULL)")
       this.db.exec("CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+      // Added after the first v2 tables; an earlier v2 database gets the column here.
+      const columns = this.db.query<{ name: string }, []>("PRAGMA table_info(review_mrs)").all().map((column) => column.name)
+      if (!columns.includes("last_error_reason")) this.db.exec("ALTER TABLE review_mrs ADD COLUMN last_error_reason TEXT")
       if (this.db.query<{ user_version: number }, []>("PRAGMA user_version").get()!.user_version < 2) this.db.exec("PRAGMA user_version = 2")
     }).immediate()
   }
@@ -358,7 +362,7 @@ export class Store {
       if (open === 0) return undefined
       const changed = this.db
         .query(
-          `UPDATE review_mrs SET record = ?, ended_state = ?, consecutive_errors = ?, last_error = ?, last_error_at = ?, degraded_at = ?, remind_at = ?, checked_at = ?
+          `UPDATE review_mrs SET record = ?, ended_state = ?, consecutive_errors = ?, last_error = ?, last_error_reason = ?, last_error_at = ?, degraded_at = ?, remind_at = ?, checked_at = ?
            WHERE watch_id = ? AND ref = ?`,
         )
         .run(
@@ -366,6 +370,7 @@ export class Store {
           state.endedState ?? null,
           state.consecutiveErrors,
           state.lastError ?? null,
+          state.lastErrorReason ?? null,
           state.lastErrorAt ?? null,
           state.degradedAt ?? null,
           state.remindAt ?? null,
@@ -524,7 +529,10 @@ export interface ReviewMrState {
   readonly record?: MrRecord
   readonly endedState?: "merged" | "closed"
   readonly consecutiveErrors: number
+  /** The raw error line; it can quote server output, so it is shown only clipped and quoted. */
   readonly lastError?: string
+  /** skulk's classification of the failure (HTTP status, timeout, …), safe to show as is. */
+  readonly lastErrorReason?: string
   /** When the current run of failed checks started. */
   readonly lastErrorAt?: number
   /** Set once a degraded event was emitted for the current outage; cleared on recovery. */
@@ -551,6 +559,7 @@ interface ReviewMrRow {
   consecutive_errors: number
   last_error: string | null
   last_error_at: number | null
+  last_error_reason: string | null
   degraded_at: number | null
   checked_at: number | null
 }
@@ -576,6 +585,7 @@ const fromReviewRow = (row: ReviewMrRow): ReviewMr => ({
   endedState: (row.ended_state as "merged" | "closed" | null) ?? undefined,
   consecutiveErrors: row.consecutive_errors,
   lastError: row.last_error ?? undefined,
+  lastErrorReason: row.last_error_reason ?? undefined,
   lastErrorAt: row.last_error_at ?? undefined,
   degradedAt: row.degraded_at ?? undefined,
   checkedAt: row.checked_at ?? undefined,

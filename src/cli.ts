@@ -7,13 +7,13 @@ import { displayCommand } from "./message.ts"
 import { exitsWatch, pollWatch, timerWatch, whenWatch, type ReviewOptions } from "./create.ts"
 import { checkBuiltin, describeCapacity, parseCapacity } from "./builtin.ts"
 import { daemonPID, nudge, runDaemon, staleDaemon } from "./daemon.ts"
-import { displayRef, parseRefs } from "./forge.ts"
+import { checkHosts, displayRef, parseRefs, type MrRef } from "./forge.ts"
 import { describeMr, parseKinds, Review, summarizeEvents, waitingOn } from "./review.ts"
 import { addReview, findReview, removeReview, watchReview } from "./review-ops.ts"
 import { env } from "./env.ts"
 import { fileLogger, logPath } from "./engine.ts"
 import { legacyStateDirectory, Store } from "./store.ts"
-import { allowExec, builtinDeps, capacityCommand, defaultPath, launchdLabel, probeCapacity, runWatch, sessionExists, watchID } from "./system.ts"
+import { allowExec, builtinDeps, capacityCommand, defaultPath, launchdLabel, probeCapacity, runCommand, runWatch, sessionExists, watchID } from "./system.ts"
 import { clip, formatDuration, formatTime, parseDuration, parseTime, redact, relative } from "./text.ts"
 import { describeCondition, isEventBuiltin, isOpen, isReview, Limits, type Builtin, type Condition, type ReviewCondition, type Watch } from "./watch.ts"
 
@@ -632,10 +632,17 @@ function describeReview(condition: ReviewCondition) {
     .join("; ")
 }
 
+/** Refuses refs on hosts glab is not logged in to (and not in $SKULK_GITLAB_HOSTS). */
+async function requireKnownHosts(refs: readonly MrRef[]) {
+  const refused = await checkHosts(refs, (argv, options) => runCommand(argv, { timeoutMs: options?.timeoutMs ?? 20_000, path: process.env.PATH }))
+  if (refused.length) fail(refused.join("\n"))
+}
+
 async function mrWatch(args: readonly string[]) {
   const refs = parseOr(() => parseRefs(args))
   const stale = staleDaemon(store, "mr-review")
   if (stale) fail(stale)
+  await requireKnownHosts(refs)
   const options = reviewOptions()
   const target = await targetSession()
   const now = Date.now()
@@ -659,10 +666,11 @@ async function mrWatch(args: readonly string[]) {
   console.log(lines.join("\n") + daemonWarning())
 }
 
-function mrAdd(args: readonly string[]) {
+async function mrAdd(args: readonly string[]) {
   const refs = parseOr(() => parseRefs(args))
   const stale = staleDaemon(store, "mr-review")
   if (stale) fail(stale)
+  await requireKnownHosts(refs)
   const result = parseOr(() => addReview(store, mrSession(), refs, Date.now()))
   fileLogger(store.root)(result.watch.id, `added ${result.added.join(", ") || "nothing new"}`)
   nudge(store.root)
@@ -695,6 +703,7 @@ function mrPending() {
   const through = events.at(-1)?.seq
   if (flags.json) return console.log(JSON.stringify({ watch: watch.id, name: watch.name, status: watch.status, events, mrs, ackThrough: through }, null, 2))
   console.log(`${watch.name} (${watch.id}, ${watch.status}): ${events.length} unacknowledged event${events.length === 1 ? "" : "s"}.`)
+  // Event texts are skulk's own wording (counts, usernames, classified errors); clipped all the same.
   for (const event of events) console.log(`  #${event.seq}  ${formatTime(event.at)}  ${displayRef(event.ref)}  ${event.kind}: ${clip(event.text, 300)}`)
   if (events.length) {
     console.log("Summary:")
