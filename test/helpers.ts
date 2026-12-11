@@ -3,6 +3,7 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import type { RunResult } from "../src/condition.ts"
 import { Engine, type Delivery, type DeliveryResult, type EngineDeps } from "../src/engine.ts"
+import type { ProbeOptions } from "../src/forge.ts"
 import { ensureStateDirectory, Store } from "../src/store.ts"
 import { messageID } from "../src/system.ts"
 import type { Watch } from "../src/watch.ts"
@@ -53,7 +54,7 @@ export class Harness {
   /** Sessions whose lookup throws, like an unreachable OpenCode. */
   readonly unreachable = new Set<string>()
   /** Replaces the scripted probe results, e.g. a fake GitLab answering `glab api` calls. */
-  exec: ((argv: readonly string[]) => Promise<RunResult>) | undefined
+  exec: ((argv: readonly string[], options?: ProbeOptions) => Promise<RunResult>) | undefined
   /** Replaces the scripted results, e.g. to run a real command or hold a check open. */
   runner: ((watch: Watch, signal?: AbortSignal) => Promise<RunResult>) | undefined
   readonly deadPIDs = new Set<number>()
@@ -90,9 +91,9 @@ export class Harness {
           return state === "idle" ? { state, idleAt: this.idleAt.get(session) } : { state }
         },
         watchStatus: (ref) => this.store.find(ref)?.status,
-        exec: async (argv) => {
+        exec: async (argv, _watch, options) => {
           this.probes.push(argv)
-          if (this.exec) return this.exec(argv)
+          if (this.exec) return this.exec(argv, options)
           return this.probeResults.shift() ?? ok("")
         },
       },
