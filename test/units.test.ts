@@ -152,6 +152,6 @@ describe("retention", () => {
     expect(existsSync(logPath(root, "wk_old"))).toBe(false)
     expect(store.get("wk_recent")).toBeDefined()
     expect(store.get("wk_open")).toBeDefined()
-    expect(store.db.query<{ user_version: number }, []>("PRAGMA user_version").get()!.user_version).toBe(1)
+    expect(store.db.query<{ user_version: number }, []>("PRAGMA user_version").get()!.user_version).toBe(2)
   })
 })

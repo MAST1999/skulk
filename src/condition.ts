@@ -6,6 +6,8 @@ export interface RunResult {
   readonly stderr: string
   readonly timedOut: boolean
   readonly error?: string
+  /** Output hit the capture cap and was cut off. */
+  readonly truncated?: boolean
 }
 
 export type Check =

@@ -1,4 +1,4 @@
-import type { BuiltinDeps } from "./builtin.ts"
+import type { BuiltinDeps, SessionInfo } from "./builtin.ts"
 import type { RunResult } from "./condition.ts"
 import type { Delivery, DeliveryResult } from "./engine.ts"
 import type { Store } from "./store.ts"
@@ -7,13 +7,15 @@ import { Limits, type Watch } from "./watch.ts"
 
 const maxOutput = 64 * 1024
 
-async function readCapped(stream: ReadableStream<Uint8Array>) {
+async function readCapped(stream: ReadableStream<Uint8Array>, max = maxOutput) {
   const decoder = new TextDecoder()
   let text = ""
+  let truncated = false
   for await (const chunk of stream) {
-    if (text.length < maxOutput) text += decoder.decode(chunk, { stream: true })
+    if (text.length < max) text += decoder.decode(chunk, { stream: true })
+    else truncated = true
   }
-  return text.slice(0, maxOutput)
+  return { text: text.slice(0, max), truncated: truncated || text.length > max }
 }
 
 export function defaultPath() {
@@ -37,7 +39,15 @@ export const killGraceMs = 2_000
  */
 export async function runCommand(
   argv: readonly string[],
-  options: { readonly cwd?: string; readonly path?: string; readonly timeoutMs: number; readonly signal?: AbortSignal; readonly killGraceMs?: number },
+  options: {
+    readonly cwd?: string
+    readonly path?: string
+    readonly timeoutMs: number
+    readonly signal?: AbortSignal
+    readonly killGraceMs?: number
+    /** Per-stream capture cap (default 64KB). */
+    readonly maxOutputBytes?: number
+  },
 ): Promise<RunResult> {
   if (options.signal?.aborted) return { exitCode: null, stdout: "", stderr: "", timedOut: false, error: "aborted" }
   let child: ReturnType<typeof Bun.spawn<"ignore", "pipe", "pipe">>
@@ -73,10 +83,10 @@ export async function runCommand(
     setTimeout(() => kill("SIGKILL"), options.killGraceMs ?? killGraceMs).unref()
   }
   options.signal?.addEventListener("abort", onAbort, { once: true })
-  const [stdout, stderr, exitCode] = await Promise.all([readCapped(child.stdout), readCapped(child.stderr), child.exited])
+  const [stdout, stderr, exitCode] = await Promise.all([readCapped(child.stdout, options.maxOutputBytes), readCapped(child.stderr), child.exited])
   clearTimeout(timer)
   options.signal?.removeEventListener("abort", onAbort)
-  return { exitCode, stdout, stderr, timedOut }
+  return { exitCode, stdout: stdout.text, stderr: stderr.text, timedOut, ...(stdout.truncated ? { truncated: true } : {}) }
 }
 
 export const runWatch = (watch: Watch, signal?: AbortSignal) =>
@@ -157,12 +167,13 @@ export const glabBinary = () => env("GLAB") ?? "glab"
 export const npmBinary = () => env("NPM") ?? "npm"
 export const launchdLabel = () => env("LABEL") ?? "dev.kitlangton.skulk"
 
-export const runProbe = (argv: readonly string[], watch: Watch) =>
-  runCommand(argv, { cwd: watch.cwd, path: watch.path, timeoutMs: watch.timeoutMs ?? 60_000 })
+export const runProbe = (argv: readonly string[], watch: Watch, options?: { readonly maxOutputBytes?: number }) =>
+  runCommand(argv, { cwd: watch.cwd, path: watch.path, timeoutMs: watch.timeoutMs ?? 60_000, maxOutputBytes: options?.maxOutputBytes })
 
 export const builtinDeps = (store: Store): BuiltinDeps => ({
   capacity: probeCapacity,
   sessionState,
+  sessionInfo,
   watchStatus: (ref) => store.find(ref)?.status,
   exec: runProbe,
 })
@@ -172,9 +183,14 @@ export const builtinDeps = (store: Store): BuiltinDeps => ({
  * when a run finishes and bumps `time.updated` while one is in progress.
  */
 export async function sessionState(sessionID: string): Promise<"idle" | "busy" | "missing"> {
+  return (await sessionInfo(sessionID)).state
+}
+
+/** The session's state, plus when it last went idle (for "has it run since we woke it?"). */
+export async function sessionInfo(sessionID: string): Promise<SessionInfo> {
   const result = await opencodeApi(["get", `/api/session/${sessionID}`], 30_000)
   if (result.exitCode !== 0) {
-    if (/SessionNotFoundError|HTTP 404/.test(`${result.stdout} ${result.stderr}`)) return "missing"
+    if (/SessionNotFoundError|HTTP 404/.test(`${result.stdout} ${result.stderr}`)) return { state: "missing" }
     throw new Error(`could not read session ${sessionID}: ${(result.error ?? result.stderr).trim().slice(0, 200)}`)
   }
   let time: { updated?: number; idle?: number } | undefined
@@ -183,5 +199,5 @@ export async function sessionState(sessionID: string): Promise<"idle" | "busy" |
   } catch {
     throw new Error(`could not parse session ${sessionID} JSON from opencode api`)
   }
-  return time?.idle !== undefined && time.idle >= (time.updated ?? 0) ? "idle" : "busy"
+  return time?.idle !== undefined && time.idle >= (time.updated ?? 0) ? { state: "idle", idleAt: time.idle } : { state: "busy" }
 }

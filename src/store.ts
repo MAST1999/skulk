@@ -3,6 +3,7 @@ import { chmodSync, closeSync, existsSync, openSync, mkdirSync, readdirSync, ren
 import { dirname, join } from "node:path"
 import { env } from "./env.ts"
 import { daemonPID } from "./pid.ts"
+import type { MrRecord } from "./forge.ts"
 import { defaultSlotSize, Limits, type Status, type Watch } from "./watch.ts"
 
 export interface Hold {
@@ -178,7 +179,53 @@ export class Store {
     )`)
     // Version 1 is the schema above; bump it with a migration when the schema changes.
     if (this.db.query<{ user_version: number }, []>("PRAGMA user_version").get()!.user_version === 0) this.db.exec("PRAGMA user_version = 1")
+    this.migrate()
     chmodSync(state.database, 0o600)
+  }
+
+  /**
+   * Version 2 adds review-watch tables (and `meta`). Additive and idempotent: an older daemon opening a
+   * v2 database only creates its v1 tables if missing and never reads these, so its watches keep working.
+   */
+  private migrate() {
+    this.db.transaction(() => {
+      this.db.exec(`CREATE TABLE IF NOT EXISTS review_mrs (
+        watch_id TEXT NOT NULL,
+        ref TEXT NOT NULL,
+        host TEXT,
+        record TEXT,
+        added_at INTEGER NOT NULL,
+        remind_at INTEGER,
+        ended_state TEXT,
+        consecutive_errors INTEGER NOT NULL DEFAULT 0,
+        last_error TEXT,
+        last_error_at INTEGER,
+        degraded_at INTEGER,
+        checked_at INTEGER,
+        PRIMARY KEY (watch_id, ref)
+      )`)
+      this.db.exec(`CREATE TABLE IF NOT EXISTS review_events (
+        watch_id TEXT NOT NULL,
+        seq INTEGER NOT NULL,
+        at INTEGER NOT NULL,
+        ref TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        text TEXT NOT NULL,
+        detail TEXT,
+        acked_at INTEGER,
+        PRIMARY KEY (watch_id, seq)
+      )`)
+      // Sequence numbers never go back, even after `skulk mr remove` deletes the newest events, so an
+      // `ack --through N` can never cover an event created later under a reused number.
+      this.db.exec("CREATE TABLE IF NOT EXISTS review_seqs (watch_id TEXT PRIMARY KEY, last_seq INTEGER NOT NULL)")
+      this.db.exec("CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+      if (this.db.query<{ user_version: number }, []>("PRAGMA user_version").get()!.user_version < 2) this.db.exec("PRAGMA user_version = 2")
+    }).immediate()
+  }
+
+  /** Runs `run` in one IMMEDIATE transaction (a write lock up front, so read-then-write cannot race). */
+  atomically<T>(run: () => T): T {
+    return this.db.transaction(run).immediate()
   }
 
   /** Deletes ended watches (and returns their IDs) that ended before `before`. */
@@ -187,6 +234,9 @@ export class Store {
       const ended = this.list(["done", "expired", "failed", "cancelled", "undeliverable"]).filter((watch) => (watch.endedAt ?? watch.firedAt ?? watch.createdAt) < before)
       const remove = this.db.query("DELETE FROM watches WHERE id = ?")
       for (const watch of ended) remove.run(watch.id)
+      // Foreign keys are off, so review rows go explicitly; this also sweeps rows a pre-v2 daemon orphaned.
+      for (const table of ["review_mrs", "review_events", "review_seqs"])
+        this.db.exec(`DELETE FROM ${table} WHERE watch_id NOT IN (SELECT id FROM watches)`)
       return ended.map((watch) => watch.id)
     }).immediate()
   }
@@ -218,6 +268,122 @@ export class Store {
       .query("UPDATE watches SET name = ?, status = ?, data = ? WHERE id = ? AND status = ?")
       .run(watch.name, watch.status, JSON.stringify(watch), watch.id, expected)
     return result.changes === 1
+  }
+
+  /**
+   * Merges `patch` into the stored watch (JSON merge patch: `undefined` deletes a key) if its status is
+   * one of `expected`. Unlike `update`, it writes only the keys given, so writers that own disjoint keys
+   * (the daemon's wake bookkeeping, the CLI's review config) never overwrite each other's changes.
+   */
+  patch(id: string, expected: Status | readonly Status[], patch: Partial<Record<keyof Watch, unknown>>) {
+    const statuses = typeof expected === "string" ? [expected] : expected
+    const json = JSON.stringify(patch, (_key, value) => (value === undefined ? null : value))
+    const result = this.db
+      .query(
+        `UPDATE watches SET data = json_patch(data, ?1), status = json_extract(json_patch(data, ?1), '$.status')
+         WHERE id = ?2 AND status IN (${statuses.map(() => "?").join(", ")})`,
+      )
+      .run(json, id, ...statuses)
+    return result.changes === 1
+  }
+
+  getMeta(key: string) {
+    return this.db.query<{ value: string }, [string]>("SELECT value FROM meta WHERE key = ?").get(key)?.value
+  }
+
+  setMeta(key: string, value: string) {
+    this.db.query("INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value").run(key, value)
+  }
+
+  reviewMrs(watchID: string): ReviewMr[] {
+    return this.db
+      .query<ReviewMrRow, [string]>("SELECT * FROM review_mrs WHERE watch_id = ? ORDER BY added_at, ref")
+      .all(watchID)
+      .map(fromReviewRow)
+  }
+
+  /** Registers refs (a new MR has no record: the daemon takes its first snapshot silently). Returns the refs that were new. */
+  addReviewRefs(watchID: string, refs: readonly { readonly ref: string; readonly host?: string }[], now: number) {
+    const insert = this.db.query("INSERT INTO review_mrs (watch_id, ref, host, added_at) VALUES (?, ?, ?, ?) ON CONFLICT DO NOTHING")
+    return refs.filter((ref) => insert.run(watchID, ref.ref, ref.host ?? null, now).changes === 1).map((ref) => ref.ref)
+  }
+
+  /** Drops MRs and their events together, so a check in flight cannot bring either back. */
+  removeReviewRefs(watchID: string, refs: readonly string[]) {
+    return this.atomically(() =>
+      refs.filter((ref) => {
+        const removed = this.db.query("DELETE FROM review_mrs WHERE watch_id = ? AND ref = ?").run(watchID, ref).changes === 1
+        this.db.query("DELETE FROM review_events WHERE watch_id = ? AND ref = ?").run(watchID, ref)
+        return removed
+      }),
+    )
+  }
+
+  reviewEvents(watchID: string, options: { readonly unacked?: boolean } = {}): ReviewEvent[] {
+    return this.db
+      .query<ReviewEventRow, [string]>(`SELECT * FROM review_events WHERE watch_id = ?${options.unacked ? " AND acked_at IS NULL" : ""} ORDER BY seq`)
+      .all(watchID)
+      .map((row) => ({
+        watchID: row.watch_id,
+        seq: row.seq,
+        at: row.at,
+        ref: row.ref,
+        kind: row.kind as ReviewEventKind,
+        text: row.text,
+        detail: row.detail ? (JSON.parse(row.detail) as ReviewEventDetail) : undefined,
+        ackedAt: row.acked_at ?? undefined,
+      }))
+  }
+
+  lastReviewSeq(watchID: string) {
+    return this.db.query<{ last_seq: number }, [string]>("SELECT last_seq FROM review_seqs WHERE watch_id = ?").get(watchID)?.last_seq ?? 0
+  }
+
+  /** Acknowledges events up to and including `through`; refuses a number no event has had yet. */
+  ackReview(watchID: string, through: number, now: number) {
+    return this.atomically(() => {
+      const last = this.lastReviewSeq(watchID)
+      if (through > last) throw new Error(`there is no event #${through} yet (the latest is #${last}); ack only what \`skulk mr pending\` showed`)
+      return this.db.query("UPDATE review_events SET acked_at = ? WHERE watch_id = ? AND seq <= ? AND acked_at IS NULL").run(now, watchID, through).changes
+    })
+  }
+
+  /**
+   * Writes one MR's check result and appends its events in one transaction. Does nothing (and returns
+   * undefined) when the MR was removed or the watch ended while the check ran, so neither comes back.
+   */
+  saveReviewCheck(watchID: string, ref: string, state: ReviewMrState, events: readonly NewReviewEvent[], now: number): number[] | undefined {
+    return this.atomically(() => {
+      const open = this.db.query<{ n: number }, [string]>("SELECT COUNT(*) AS n FROM watches WHERE id = ? AND status IN ('active', 'firing')").get(watchID)!.n
+      if (open === 0) return undefined
+      const changed = this.db
+        .query(
+          `UPDATE review_mrs SET record = ?, ended_state = ?, consecutive_errors = ?, last_error = ?, last_error_at = ?, degraded_at = ?, remind_at = ?, checked_at = ?
+           WHERE watch_id = ? AND ref = ?`,
+        )
+        .run(
+          state.record ? JSON.stringify(state.record) : null,
+          state.endedState ?? null,
+          state.consecutiveErrors,
+          state.lastError ?? null,
+          state.lastErrorAt ?? null,
+          state.degradedAt ?? null,
+          state.remindAt ?? null,
+          now,
+          watchID,
+          ref,
+        ).changes
+      if (changed === 0) return undefined
+      let seq = this.lastReviewSeq(watchID)
+      const insert = this.db.query("INSERT INTO review_events (watch_id, seq, at, ref, kind, text, detail) VALUES (?, ?, ?, ?, ?, ?, ?)")
+      const seqs = events.map((event) => {
+        insert.run(watchID, ++seq, now, ref, event.kind, event.text, event.detail ? JSON.stringify(event.detail) : null)
+        return seq
+      })
+      if (seqs.length > 0)
+        this.db.query("INSERT INTO review_seqs (watch_id, last_seq) VALUES (?, ?) ON CONFLICT(watch_id) DO UPDATE SET last_seq = excluded.last_seq").run(watchID, seq)
+      return seqs
+    })
   }
 
   get(id: string) {
@@ -315,3 +481,102 @@ interface HoldRow {
   acquired_at: number
   expires_at: number
 }
+
+export type ReviewEventKind =
+  | "approval-added"
+  | "approval-changed"
+  | "approval-reset"
+  | "comment"
+  | "changes-requested"
+  | "pipeline-failed"
+  | "pipeline-passed"
+  | "pipeline-canceled"
+  | "conflict"
+  | "merged"
+  | "closed"
+  | "reminder"
+  | "degraded"
+
+/** Structured facts behind an event's text (usernames and counts only, never note bodies). */
+export interface ReviewEventDetail {
+  readonly authors?: readonly string[]
+  readonly count?: number
+  readonly threads?: number
+}
+
+export interface NewReviewEvent {
+  readonly kind: ReviewEventKind
+  readonly text: string
+  readonly detail?: ReviewEventDetail
+}
+
+export interface ReviewEvent extends NewReviewEvent {
+  readonly watchID: string
+  readonly seq: number
+  readonly at: number
+  readonly ref: string
+  readonly ackedAt?: number
+}
+
+/** The daemon-owned state of one registered MR. */
+export interface ReviewMrState {
+  /** Undefined until the first (silent, baseline) snapshot. */
+  readonly record?: MrRecord
+  readonly endedState?: "merged" | "closed"
+  readonly consecutiveErrors: number
+  readonly lastError?: string
+  /** When the current run of failed checks started. */
+  readonly lastErrorAt?: number
+  /** Set once a degraded event was emitted for the current outage; cleared on recovery. */
+  readonly degradedAt?: number
+  readonly remindAt?: number
+}
+
+export interface ReviewMr extends ReviewMrState {
+  readonly watchID: string
+  readonly ref: string
+  readonly host?: string
+  readonly addedAt: number
+  readonly checkedAt?: number
+}
+
+interface ReviewMrRow {
+  watch_id: string
+  ref: string
+  host: string | null
+  record: string | null
+  added_at: number
+  remind_at: number | null
+  ended_state: string | null
+  consecutive_errors: number
+  last_error: string | null
+  last_error_at: number | null
+  degraded_at: number | null
+  checked_at: number | null
+}
+
+interface ReviewEventRow {
+  watch_id: string
+  seq: number
+  at: number
+  ref: string
+  kind: string
+  text: string
+  detail: string | null
+  acked_at: number | null
+}
+
+const fromReviewRow = (row: ReviewMrRow): ReviewMr => ({
+  watchID: row.watch_id,
+  ref: row.ref,
+  host: row.host ?? undefined,
+  record: row.record ? (JSON.parse(row.record) as MrRecord) : undefined,
+  addedAt: row.added_at,
+  remindAt: row.remind_at ?? undefined,
+  endedState: (row.ended_state as "merged" | "closed" | null) ?? undefined,
+  consecutiveErrors: row.consecutive_errors,
+  lastError: row.last_error ?? undefined,
+  lastErrorAt: row.last_error_at ?? undefined,
+  degradedAt: row.degraded_at ?? undefined,
+  checkedAt: row.checked_at ?? undefined,
+})

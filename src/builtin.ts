@@ -4,13 +4,21 @@ import { Limits, type Builtin, type Status, type Watch } from "./watch.ts"
 
 export type SessionState = "idle" | "busy" | "missing"
 
+export interface SessionInfo {
+  readonly state: SessionState
+  /** When an idle session last finished a run. */
+  readonly idleAt?: number
+}
+
 export interface BuiltinDeps {
   /** Runs the capacity probe (`mac-sim-lease --status` by default). */
   readonly capacity: (watch: Watch) => Promise<RunResult>
   readonly sessionState: (sessionID: string) => Promise<SessionState>
+  /** Like sessionState, with the idle time; review re-wakes use it to tell whether the last wake was acted on. */
+  readonly sessionInfo?: (sessionID: string) => Promise<SessionInfo>
   readonly watchStatus: (ref: string) => Status | undefined
-  /** Runs an external CLI probe (`gh` or `npm`) at the command-runner boundary. */
-  readonly exec?: (argv: readonly string[], watch: Watch) => Promise<RunResult>
+  /** Runs an external CLI probe (`gh`, `glab` or `npm`) at the command-runner boundary. */
+  readonly exec?: (argv: readonly string[], watch: Watch, options?: { readonly maxOutputBytes?: number }) => Promise<RunResult>
 }
 
 export interface Capacity {
@@ -482,5 +490,7 @@ export async function checkBuiltin(watch: Watch, condition: Builtin, deps: Built
       if (!deps.exec) throw new Error("npm condition needs an exec probe")
       return checkNpm(watch, condition, deps.exec)
     }
+    case "mr-review":
+      throw new Error("review watches are processed by the engine's review path, not checkBuiltin")
   }
 }

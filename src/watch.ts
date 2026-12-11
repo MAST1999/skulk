@@ -32,6 +32,17 @@ export type Condition =
       readonly ref?: string
       readonly sha?: string
     }
+  // A review watch over registered merge requests; config only, MR state lives in review_* tables.
+  | {
+      readonly type: "mr-review"
+      readonly kinds: readonly ReviewKind[]
+      readonly remindAfterMs?: number
+      readonly maxAgeMs: number
+      /** Skip notes by the account glab is logged in as (the agent's own comments). */
+      readonly ignoreSelf: boolean
+      /** Bumped by every amendment, so a check can tell its config changed underneath it. */
+      readonly rev: number
+    }
   | {
       readonly type: "npm"
       readonly pkg: string
@@ -42,14 +53,24 @@ export type Condition =
       readonly publishedAfter?: number
     }
 
+export const reviewKinds = ["approval", "comment", "changes-requested", "pipeline", "conflict", "merged", "reminder"] as const
+export type ReviewKind = (typeof reviewKinds)[number]
+
 export const eventBuiltinTypes = ["gh-run", "pr-checks", "npm", "gl-pipeline"] as const
-export const builtinTypes = ["capacity", "idle", "done", ...eventBuiltinTypes] as const
+// mr-review is evaluated by the daemon (never as a command), but not through checkBuiltin: the engine
+// runs it on its own path. A daemon from before review watches misreads it as a command poll, which is
+// why the CLI refuses to create one while such a daemon is running.
+export const builtinTypes = ["capacity", "idle", "done", "mr-review", ...eventBuiltinTypes] as const
 
 export type EventBuiltin = Extract<Condition, { readonly type: (typeof eventBuiltinTypes)[number] }>
 export type Builtin = Extract<Condition, { readonly type: (typeof builtinTypes)[number] }>
 
 export const isBuiltin = (condition: Condition | undefined): condition is Builtin =>
   condition !== undefined && (builtinTypes as readonly string[]).includes(condition.type)
+
+export type ReviewCondition = Extract<Condition, { readonly type: "mr-review" }>
+
+export const isReview = (watch: Watch): watch is Watch & { condition: ReviewCondition } => watch.condition?.type === "mr-review"
 
 export const isEventBuiltin = (condition: Condition | undefined): condition is EventBuiltin =>
   condition !== undefined && (eventBuiltinTypes as readonly string[]).includes(condition.type)
@@ -105,6 +126,23 @@ export interface Watch {
   noDeliver?: boolean
   /** Foreground wait only: the waiting `skulk` process. If it dies, the watch is cancelled and its slot released. */
   ownerPID?: number
+  // review watches (mr-review): wake bookkeeping, written only by the daemon through Store.patch
+  /** Next poll of the merge requests; `dueAt` is the earlier of this and `nextWakeAt`. */
+  nextCheckAt?: number
+  /** Highest event sequence number the current wake covers. */
+  wakeSeq?: number
+  /** Oldest unacknowledged event when the batch started; a higher one means a partial ack happened. */
+  wakeFloor?: number
+  /** When the current wake was delivered; undefined while it is still being retried. */
+  wakeDeliveredAt?: number
+  /** Wakes delivered for the current batch of unacknowledged events (the first plus re-wakes). */
+  wakeCount?: number
+  /** Next delivery attempt (undelivered) or re-wake (delivered and still unacknowledged). */
+  nextWakeAt?: number
+  wakeAttempts?: number
+  lastWakeAt?: number
+  lastWakeError?: string
+  lastSessionCheckAt?: number
 }
 
 export const Limits = {
@@ -173,6 +211,8 @@ export const describeCondition = (condition: Condition | undefined) => {
             : (condition.ref ?? "")
       return `until the GitLab pipeline ${condition.repo} ${target} completes`
     }
+    case "mr-review":
+      return `until the registered merge requests are merged or closed (reporting ${condition.kinds.join(", ")})`
     case "npm":
       return condition.mode === "changes"
         ? `until npm ${condition.pkg}@${condition.tag ?? "latest"} changes${condition.from ? ` from ${condition.from}` : ""}`
