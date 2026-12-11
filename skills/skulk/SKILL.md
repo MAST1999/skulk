@@ -3,7 +3,7 @@ name: skulk
 description: >-
   Wait for something without sleep-polling: schedule an OpenCode session wake-up with skulk.
   Use whenever an agent needs to wait for CI, GitHub Actions runs, pull request checks, GitLab
-  pipelines, merge request pipelines, an npm publish, a deploy, an approval, another agent
+  pipelines, merge request pipelines, an npm publish, a deploy, review or approval of your merge requests, another agent
   session or watch to finish, a long-running command to exit, the machine to have capacity for
   heavy work, or a time of day. Use it instead of `sleep` loops, repeated polling, or asking
   the user to check back later.
@@ -67,6 +67,28 @@ skulk poll --every 5m --changes --from PENDING --name approval \
 
 Poll conditions: `--changes [--from V]`, `--equals V`, `--matches REGEX`, `--succeeds`. A failing or empty check never counts as a change, so a logged-out CLI can't cause a false wake. Every watch takes `--deadline` (default 48h, max 14d) and wakes you if it expires.
 
+## Watching your own merge requests
+
+Use this after you open GitLab merge requests and wait for review. One watch per session keeps running until its MRs are merged or closed, wakes you on each change, and repeats the wake until you acknowledge it. It reports and never acts.
+
+**Availability check.** Run `skulk help | grep -q "skulk mr watch" && echo available`. Nothing printed, or `skulk mr watch` failing with an error about the daemon (it refuses while an older daemon runs): skip this section and use `skulk when gl-pipeline --mr N` for pipelines, re-armed after each wake.
+
+```sh
+skulk mr watch group/project!42 group/project!43 --do "Review changes on my MRs: fix code comments on the branch, merge nothing until a human approves the current head."
+skulk mr add group/project!44        # after opening another MR
+skulk mr pending                     # on wake: what changed, with event numbers
+skulk mr ack --through 17            # after acting; N is the last number `pending` showed you
+skulk mr remove group/project!43
+skulk mr status                      # every active watch, for the human
+skulk mr stop                        # when done
+```
+
+- Register only MRs you opened yourself, by explicit ref (`group/project!42` or the MR URL). Never register someone else's MRs, and never search for MRs by author.
+- `--on approval,comment,changes-requested,pipeline,conflict,merged,reminder` picks the change kinds; the default is every kind but `reminder`. `--remind-after 2h` adds a reminder while an MR has no approval.
+- A wake lists counts, kinds, authors and refs, never comment text. Read the MR itself, then ack. Unacknowledged changes re-wake you with growing gaps, so ack as soon as you have handled them.
+- Your own account's comments are ignored by default (`--keep-own-comments` includes them).
+- The watch ends when every MR is merged or closed (closed is final), after `--max-age` (default 7d, max 30d), or on `skulk mr stop`. GitHub PRs are not supported yet.
+
 ## Writing `--do`
 
 The woken session may have lost context, so make `--do` self-contained: include the repo, PR or run number, links, branch names, and exactly what to do on success and on failure. Give every watch a short `--name` so it can be inspected and cancelled.
@@ -99,4 +121,4 @@ Give long blocking commands a long shell timeout so the harness doesn't backgrou
 
 ## Security
 
-`skulk poll` and `skulk when exits` store a command the daemon runs later as the user, outside the agent's permission prompt. Don't add a blanket `skulk *` allow rule. Allow only the subcommands that can't run commands (`in`, `at`, `when gh-run|pr-checks|gl-pipeline|npm|capacity|idle|done`, `wait`, `list`, `show`, `logs`, `cancel`, `release`), and keep `skulk poll`, `skulk when exits` and `skulk run` on ask. `SKULK_ALLOW_EXEC=0` in the daemon's environment disables command watches entirely; timers and built-in triggers keep working.
+`skulk poll` and `skulk when exits` store a command the daemon runs later as the user, outside the agent's permission prompt. Don't add a blanket `skulk *` allow rule. Allow only the subcommands that can't run commands (`in`, `at`, `when gh-run|pr-checks|gl-pipeline|npm|capacity|idle|done`, `mr`, `wait`, `list`, `show`, `logs`, `cancel`, `release`), and keep `skulk poll`, `skulk when exits` and `skulk run` on ask. `SKULK_ALLOW_EXEC=0` in the daemon's environment disables command watches entirely; timers and built-in triggers keep working.
