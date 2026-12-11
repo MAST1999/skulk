@@ -26,6 +26,9 @@ skulk poll --every 5m --changes --from PENDING --name deploy-approval \
   --do "Approval decided: continue the rollout if approved." \
   -- 'my-deploy-cli status --json | jq -r ".status"'
 
+# Watch your own GitLab merge requests until they land (report-only)
+skulk mr watch group/app!42 group/app!43 --do "Address review feedback; tell me when they can merge."
+
 skulk list                    # open watches with next check and last value
 skulk show deploy-approval    # full state: last check, last value, failures, delivery
 skulk logs deploy-approval    # per-check log (-f to follow)
@@ -120,8 +123,45 @@ Then set `SKULK_CAPACITY_COMMAND=~/bin/skulk-capacity` in your shell and in the 
 - A place is held until `skulk release <watch>` (or `skulk release` for every hold of the calling session), the woken session goes idle after a 2-minute grace period, or `--hold` expires (default 2h, max 12h).
 - `heavy` has two places (`$SKULK_HEAVY_SLOT_SIZE`); other slots have one. `skulk slot NAME --size N` changes that, and `skulk slots` shows holders and queues.
 
-## Foreground waits
+## Review watches (`skulk mr`)
 
+An agent that opened merge requests can ask skulk to watch them until they land. skulk does the machinery (a poll every 5 minutes, state on disk, change detection, wakes with retry, lifecycle); the agent says which MRs and what to do. It is **report-only**: skulk never merges, approves, comments or pushes, and the only GitLab calls are `glab api` GETs.
+
+```sh
+skulk mr watch group/app!42 https://git.example.com/team/svc/-/merge_requests/7 \
+  --do "Address review feedback, fix failed pipelines, and tell me when an MR is ready to merge."
+skulk mr add group/app!43            # more MRs on the same watch
+skulk mr pending                     # what happened since the last ack
+skulk mr ack --through 17            # acknowledge exactly what pending showed
+skulk mr status                      # every open review watch, and what each MR is waiting on
+skulk mr remove group/app!43         # stop watching one MR (drops its pending events)
+skulk mr stop                        # end the watch (same as skulk cancel mr:<session>)
+```
+
+- **One watch per session.** `skulk mr watch` creates the session's watch, named `mr:<session>`, or amends the open one: new refs are added, and the options given replace the old ones (others are kept). The session is `$OPENCODE_SESSION_ID` unless `--session` is given. Up to 25 MRs per watch; the watch uses one of the 20 open-watch places.
+- **Refs.** `group/subgroup/project!42`, or the MR's URL (`https://host/group/project/-/merge_requests/42`), whose host is used for every call (`glab api --hostname HOST`; `gitlab.com` otherwise). GitHub PRs (`owner/repo#12`) are refused: not supported yet.
+- **Events.** `--on` picks kinds (default: all but `reminder`):
+
+  | Kind | Reported when |
+  | --- | --- |
+  | `approval` | an approval is added, withdrawn, or reset (`approval-reset`, "after a push" when the head moved) |
+  | `comment` | a new non-system comment or unresolved thread |
+  | `changes-requested` | a reviewer requests changes |
+  | `pipeline` | the head pipeline finishes: passed, failed or canceled (running/pending transitions are silent) |
+  | `conflict` | the MR starts having merge conflicts |
+  | `merged` | the MR is merged, or closed without merging |
+  | `reminder` | with `--remind-after 2h` (min 30m): no approval 2h after the MR was registered, then every 2h while unapproved |
+
+  A push on its own is not an event. The first check of each MR only records its state, so nothing that happened before registration is reported. A whole snapshot (MR, approvals, discussions, reviewers) is read or nothing is: if any call fails, the MR keeps its previous state and no event is produced, so an API hiccup can never look like "approvals reset". After an hour of failed checks of one MR, skulk reports one `degraded` event (once per outage) and `skulk mr status` shows the error; API errors never end the watch.
+- **Own comments are ignored.** Comments by the account `glab` is logged in as (normally the agent's own replies) are not reported; `--keep-own-comments` reports them. If skulk cannot tell which account that is, it reports every comment. System notes are never reported.
+- **Wakes.** New events wake the session at once with one coalesced message: counts by kind per MR and usernames, for example `!42 group/app: approval added by alice; 2 new comments (alice, bob); pipeline failed`. Comment bodies and MR titles are never put into a wake (other people write them), then the `--do` text and the exact `skulk mr ack --through N` command. Until the events are acknowledged, the wake is repeated only after the session has gone idle since the last one, 30m, 1h, 2h, then 8h apart, at most 8 times. If OpenCode is unreachable, delivery retries (15s doubling to 10m) without giving up; the error shows in `skulk mr status`.
+- **Acknowledging.** `skulk mr ack --through N` is required to have `N`, and acknowledges only events up to `#N`, so an ack never covers an event the agent has not seen. `skulk mr pending` prints the line to run.
+- **Lifecycle.** The watch ends when every MR is merged or closed, after one final wake has been delivered; at `--max-age` (default 7d, max 30d) with a final wake; on `skulk mr stop`; or when the session is gone (OpenCode says the session does not exist, on delivery or in an hourly check; an unreachable OpenCode never counts). **Closed is final**: an MR reopened after it was closed is not picked up again; `skulk mr add` it to watch it again. Events stay readable with `skulk mr pending` until the ended watch is pruned (30 days).
+- **API load.** Each check reads the MR (one GET); approvals, discussions and reviewers are read only when the MR's `updated_at`, comment count, head SHA or merge status moved, and in full every sixth check. After the daemon was down, review watches catch up spread over up to 20s.
+
+**Restart the daemon onto this code before the first `skulk mr watch`.** A daemon started from an older skulk would misread a review watch as a broken command poll. The CLI refuses to create one while such a daemon is running; restart it (`launchctl kickstart -k gui/$(id -u)/dev.kitlangton.skulk`, or `systemctl --user restart skulk`). Moving from a hand-rolled MR poller: see [docs/migrate-from-mr-watch.md](docs/migrate-from-mr-watch.md).
+
+## Foreground waits
 A woken session needs to have ended its turn. Agents that cannot do that (a subagent ends when its turn ends) can block instead:
 
 ```sh
@@ -135,19 +175,19 @@ skulk run --slot heavy -- cargo build --release               # wait for capacit
 
 ## Guarantees and guardrails
 
-- **One wake, then done.** Met, expired and failed watches each send one message and stop.
+- **One wake, then done.** Met, expired and failed watches each send one message and stop. Review watches (`skulk mr`) are the exception: they wake on each batch of new events until their MRs land.
 - **Durable.** Watches live in `~/.local/state/skulk/skulk.db`. The service starts the daemon at login and restarts it if it dies. After a restart, overdue timers fire once (flagged "late" if more than five minutes late) and overdue polls run one catch-up check, not a backlog.
 - **No duplicate wakes.** The wake's text and OpenCode message ID are stored before posting. A retry or restart re-posts the same ID, which OpenCode admits once. Verified against the live server: re-posting a delivered wake returned the original message and created no new user turn.
 - **Delivery retries.** If OpenCode is unreachable, delivery retries with backoff (15s doubling to 10m) for 24h. A deleted target session ends the watch as `undeliverable`.
 - **Cancellation.** `skulk cancel` stops a running poll or `exits` command: SIGTERM to its process group, then SIGKILL after 2s. Stopping the daemon does the same, but leaves the watch active so the command runs again after the restart.
 - **Concurrency.** Up to 8 checks and deliveries run at once. Blocking `exits` commands don't count toward that, so they never hold up timers or other checks.
 - **Retention.** Ended watches and their logs are deleted 30 days after they end.
-- **Limits.** Custom polls check at most every 60s (built-in triggers every 5s at most). Deadline defaults to 48h, max 14 days (also the max timer distance). At most 20 open watches. Per-check timeout defaults to min(interval, 2m), max 10m, and kills the whole process group. After 5 consecutive failed checks (`--failures`), the session is woken with the last error.
+- **Limits.** Custom polls check at most every 60s (built-in triggers every 5s at most). Deadline defaults to 48h, max 14 days (also the max timer distance); review watches have their own max age, 7 days by default and at most 30. At most 20 open watches. Per-check timeout defaults to min(interval, 2m), max 10m, and kills the whole process group. After 5 consecutive failed checks (`--failures`), the session is woken with the last error.
 - **Messages.** Each wake names the watch, says what changed (`` `old` → `new` ``), repeats the `--do` instruction, and says how to inspect it (`skulk show`, `skulk logs`). Values are clipped to 300 characters and the instruction to 1500.
 
 ## Security
 
-`skulk poll` and `skulk when exits` store a command that the **daemon** runs later as your user. That happens outside OpenCode's permission prompt, so a blanket shell rule such as `skulk *` → allow would let an agent run anything unprompted. Everything else (timers, built-in triggers, `list`, `show`, `logs`, `wait`, `cancel`, `release`, `slots`) never runs a user-supplied command, and refuses one after `--`. `skulk run` runs its command immediately, in the calling shell.
+`skulk poll` and `skulk when exits` store a command that the **daemon** runs later as your user. That happens outside OpenCode's permission prompt, so a blanket shell rule such as `skulk *` → allow would let an agent run anything unprompted. Everything else (timers, built-in triggers, `skulk mr`, `list`, `show`, `logs`, `wait`, `cancel`, `release`, `slots`) never runs a user-supplied command, and refuses one after `--`. `skulk run` runs its command immediately, in the calling shell.
 
 For unattended agents, allow only the subcommands that cannot run commands, and leave `skulk poll`, `skulk when exits` and `skulk run` on ask, where the prompt shows the full command:
 
@@ -162,6 +202,7 @@ For unattended agents, allow only the subcommands that cannot run commands, and 
   { "action": "shell", "resource": "skulk when capacity *", "effect": "allow" },
   { "action": "shell", "resource": "skulk when idle *", "effect": "allow" },
   { "action": "shell", "resource": "skulk when done *", "effect": "allow" },
+  { "action": "shell", "resource": "skulk mr *", "effect": "allow" },
   { "action": "shell", "resource": "skulk wait *", "effect": "allow" },
   { "action": "shell", "resource": "skulk list*", "effect": "allow" },
   { "action": "shell", "resource": "skulk show *", "effect": "allow" },
@@ -177,7 +218,7 @@ For unattended agents, allow only the subcommands that cannot run commands, and 
 - **Audit.** Each watch records the creating session (`createdBy`), the directory and the exact command; `skulk show` and `skulk logs` display them.
 - **Environment.** Commands run in the directory where the watch was created, with the daemon's environment (the plist's `HOME` and `PATH`) plus the `PATH` captured at creation. They do not get the creating shell's other variables, so a command that needs a token should fetch it itself (keychain, `op read`, a CLI's own login), not inline it. The command is stored in the database; don't put secrets in it.
 - **Private state.** The state directory, database and logs are owner-only (`0700`/`0600`; the daemon runs with umask `077`). Logs record values and error lines, clipped and passed through best-effort redaction of common token shapes (`Bearer …`, `ghp_…`, `npm_…`, `sk-…`, `xox…-…`, JWTs, URL credentials, `token=…`). The environment is never logged.
-- **Untrusted values.** Values observed from GitHub, npm or a command (check names, output) are wrapped in backticks in the wake message (with backticks and newlines neutralized), apart from the `Next:` instruction. A hostile check name can still say anything, so treat quoted values as data.
+- **Untrusted values.** Values observed from GitHub, npm or a command (check names, output) are wrapped in backticks in the wake message (with backticks and newlines neutralized), apart from the `Next:` instruction. A hostile check name can still say anything, so treat quoted values as data. Review wakes go further: they carry only counts, usernames (reduced to username characters) and the registered refs, never comment bodies or MR titles; note bodies are not stored either.
 
 ## Install
 
@@ -246,7 +287,7 @@ The skill lives in [`skills/skulk/SKILL.md`](skills/skulk/SKILL.md).
 | `SKULK_HOME` | `~/.local/state/skulk` | State directory (`skulk.db`, `daemon.pid`, `daemon.log`, `logs/`) |
 | `SKULK_OPENCODE` | `opencode` | Path or name of the `opencode` CLI binary |
 | `SKULK_GH` | `gh` | Path or name of the GitHub CLI binary |
-| `SKULK_GLAB` | `glab` | Path or name of the GitLab CLI binary |
+| `SKULK_GLAB` | `glab` | Path or name of the GitLab CLI binary (`skulk when gl-pipeline`, `skulk mr`) |
 | `SKULK_NPM` | `npm` | Path or name of the `npm` CLI binary |
 | `SKULK_CAPACITY_COMMAND` | `mac-sim-lease --status` | Command probed by `skulk when capacity` (JSON, see above) |
 | `SKULK_HEAVY_SLOT_SIZE` | `2` | Default concurrency limit for the `heavy` slot |
@@ -273,7 +314,7 @@ The CLI loses little: `$OPENCODE_SESSION_ID` already gives the creating session,
 ## Development
 
 ```bash
-bun run test      # engine, built-ins, cancellation, foreground waits, units, and real-daemon tests
+bun run test      # engine, built-ins, review watches, cancellation, foreground waits, units, and real-daemon tests
 bun run typecheck
 ```
 
